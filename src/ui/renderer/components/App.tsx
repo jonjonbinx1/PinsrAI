@@ -7,9 +7,10 @@ import { AgentList } from './AgentList';
 import { AgentChatView } from './AgentChatView';
 import { SettingsPanel } from './SettingsPanel';
 import { SkillManagementView } from './SkillManagementView';
+import { MarketplaceView } from './MarketplaceView';
 import type { AgentInfo } from '../types';
 
-type View = 'chat' | 'settings' | 'skills';
+type View = 'chat' | 'settings' | 'skills' | 'marketplace';
 
 const styles = {
   container: {
@@ -117,8 +118,8 @@ export function App(): React.JSX.Element {
       case 'settings':
         return <SettingsPanel selectedAgentId={selectedAgentId} />;
       case 'skills':
-        return <SkillManagementView selectedAgentId={selectedAgentId} />;
-      default:
+        return <SkillManagementView selectedAgentId={selectedAgentId} />;      case 'marketplace':
+        return <MarketplaceView />;      default:
         return null;
     }
   };
@@ -130,7 +131,7 @@ export function App(): React.JSX.Element {
           <span>⚡</span> PinsrAI
         </div>
         <div style={styles.navButtons}>
-          {(['chat', 'skills', 'settings'] as View[]).map((v) => (
+          {(['chat', 'skills', 'marketplace', 'settings'] as View[]).map((v) => (
             <button
               key={v}
               style={{ ...styles.navBtn, ...(view === v ? styles.navBtnActive : {}) }}

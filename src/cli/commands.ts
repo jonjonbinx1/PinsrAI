@@ -25,7 +25,7 @@ export async function initCommand(): Promise<void> {
   await initializeProviders();
   // Ensure bundled skills are available in the user's skills directory.
   await installBundledSkills({ force: false });
-  getSkillRegistry().loadSkills();
+  await getSkillRegistry().loadSkills();
   logger.info('PinsrAI initialized successfully.');
 }
 
@@ -60,14 +60,14 @@ export async function startAgentCommand(agentId: string): Promise<void> {
   await initializeProviders();
   // Install bundled skills to user's skills dir if missing, then load with agent-level precedence.
   await installBundledSkills({ force: false });
-  getSkillRegistry().loadSkills(agentId);
+  await getSkillRegistry().loadSkills(agentId);
   const instance = await manager.startAgent(agentId);
   console.log(`Agent ${instance.getConfig().name} started.`);
 }
 
 export async function chatCommand(agentId: string): Promise<void> {
   await initializeProviders();
-  getSkillRegistry().loadSkills();
+  await getSkillRegistry().loadSkills();
 
   const instance = await manager.startAgent(agentId);
   console.log(`\nChatting with ${instance.getConfig().name}. Type 'exit' to quit.\n`);
@@ -196,7 +196,7 @@ export async function updateSkillsCommand(): Promise<void> {
 }
 
 export async function listSkillsCommand(): Promise<void> {
-  getSkillRegistry().loadSkills();
+  await getSkillRegistry().loadSkills();
   const skills = getSkillRegistry().listAll();
   if (skills.length === 0) {
     console.log('No skills found in /skills/ directory.');

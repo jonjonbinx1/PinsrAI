@@ -3,7 +3,8 @@
  * Starts the harness backend and exposes IPC channels to the renderer.
  */
 
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { dialog } from 'electron';
 import * as path from 'path';
 import { AgentManager } from '../core/agentManager';
 import { loadGlobalConfig, saveGlobalConfig, GlobalConfig, loadAgentConfig, saveAgentConfig, AgentConfig } from '../core/config';
@@ -17,6 +18,10 @@ import { installBundledSkills } from '../skills/installer';
 import { DiscordAgentBinding } from '../discord/discordAgentBinding';
 import { getDiscordClientManager } from '../discord/discordClientManager';
 import { VerificationStateStore } from '../persistence/verificationStateStore';
+import { uiActionRegistry, registerBuiltinActions } from '../skills/uiActionRegistry';
+import { resolveSkillConfig, saveSkillConfig } from '../core/skillUiConfig';
+import * as fs from 'fs';
+import { agentDir, pinsrRoot } from '../core/pinsrPaths';
 
 let mainWindow: BrowserWindow | null = null;
 const agentManager = new AgentManager();
@@ -51,7 +56,10 @@ async function initializeBackend(): Promise<void> {
   await initializeProviders();
   // Ensure bundled skills are present in the user's skills directory for the GUI.
   await installBundledSkills({ force: false, backup: true });
-  getSkillRegistry().loadSkills();
+  await getSkillRegistry().loadSkills();
+
+  // Register built-in UI action handlers
+  registerBuiltinActions();
 
   // Start periodic skill verification if enabled
   const globalConfig = loadGlobalConfig();
@@ -71,7 +79,7 @@ function startPeriodicSync(intervalMinutes: number): void {
       const config = loadGlobalConfig();
       if (config.verification.autoUpdate) {
         await pullSkillUpdates();
-        getSkillRegistry().loadSkills();
+        await getSkillRegistry().loadSkills();
       }
     } catch (err) {
       logger.error(`Periodic sync failed: ${err}`);
@@ -169,20 +177,34 @@ function registerIpcHandlers(): void {
 
   // Skills management
   ipcMain.handle('skills:list', () => {
-    return getSkillRegistry().listAll().map((s) => ({
-      name: s.metadata.name,
-      version: s.metadata.version,
-      description: s.metadata.description,
-      requiresCode: s.metadata.requiresCode,
-      valid: s.valid,
-      errors: s.validationErrors,
-      tags: s.metadata.tags,
-    }));
+    const { localSkillsDir } = require('../core/pinsrPaths');
+    return getSkillRegistry().listAll().map((s) => {
+      let relPath: string | undefined;
+      try {
+        relPath = path.relative(localSkillsDir(), s.folderPath).replace(/\\/g, '/');
+      } catch {
+        relPath = undefined;
+      }
+      return {
+        name: s.metadata.name,
+        contributor: s.metadata.contributor || '',
+        version: s.metadata.version,
+        description: s.metadata.description,
+        requiresCode: s.metadata.requiresCode,
+        valid: s.valid,
+        errors: s.validationErrors,
+        tags: s.metadata.tags,
+        path: relPath,
+        uiSchema: s.uiSchema ?? null,
+      };
+    });
   });
 
   ipcMain.handle('skills:reload', () => {
-    getSkillRegistry().loadSkills();
-    return { success: true };
+    return (async () => {
+      await getSkillRegistry().loadSkills();
+      return { success: true };
+    })();
   });
 
   ipcMain.handle('skills:sync', async () => {
@@ -204,7 +226,7 @@ function registerIpcHandlers(): void {
     await syncRemoteSkillsRepo();
     const updated = await pullSkillUpdates();
     if (updated.length > 0) {
-      getSkillRegistry().loadSkills();
+      await getSkillRegistry().loadSkills();
     }
     return { updated };
   });
@@ -231,6 +253,26 @@ function registerIpcHandlers(): void {
       return { success: true };
     },
   );
+
+  // Marketplace
+  ipcMain.handle('marketplace:list', async () => {
+    const { listRemoteSkills } = require('../skills/marketplace');
+    // ensure repo is synced and return catalog
+    const skills = await listRemoteSkills();
+    return skills;
+  });
+
+  ipcMain.handle('marketplace:refresh', async () => {
+    const { syncRemoteSkillsRepo } = require('../skills/skillVerifier');
+    await syncRemoteSkillsRepo();
+    return { success: true };
+  });
+
+  ipcMain.handle('marketplace:install', async (_event: any, relativePath: string) => {
+    const { installRemoteSkill } = require('../skills/marketplace');
+    const result = await installRemoteSkill(relativePath);
+    return result;
+  });
 
   // Global config
   ipcMain.handle('config:get', () => loadGlobalConfig());
@@ -274,6 +316,141 @@ function registerIpcHandlers(): void {
     await getSecretsManager().remove(provider);
     return { success: true };
   });
+
+  // ─── Skill UI Config ────────────────────────────────────────────────────────
+
+  /**
+   * Get merged skill config for a given skill.
+   * Returns { values, sources } where sources maps each key to 'global'|'agent'|'default'.
+   */
+  ipcMain.handle(
+    'skills:get-ui-config',
+    (_, skillName: string, agentId?: string) => {
+      const skill = getSkillRegistry().get(skillName);
+      const schema = skill?.uiSchema;
+      return resolveSkillConfig(skillName, agentId, schema);
+    },
+  );
+
+  /**
+   * Save skill config for a given scope.
+   * Returns { success, validationErrors }.
+   */
+  ipcMain.handle(
+    'skills:save-ui-config',
+    (
+      _,
+      skillName: string,
+      scope: 'global' | 'agent',
+      agentId: string | null,
+      values: Record<string, unknown>,
+    ) => {
+      const skill = getSkillRegistry().get(skillName);
+      const schema = skill?.uiSchema;
+      return saveSkillConfig(skillName, scope, agentId, values, schema);
+    },
+  );
+
+  /**
+   * Invoke a harness-registered UI action button handler.
+   * Skills CANNOT register handlers — only the harness can.
+   */
+  ipcMain.handle(
+    'skills:ui-action',
+    async (
+      _,
+      actionId: string,
+      skillName: string,
+      agentId: string | null,
+    ) => {
+      const skill = getSkillRegistry().get(skillName);
+      const schema = skill?.uiSchema;
+      const { values } = resolveSkillConfig(skillName, agentId, schema);
+      return uiActionRegistry.invoke(actionId, { skillName, config: values, agentId });
+    },
+  );
+
+  /**
+   * Open an external URL in the system default browser.
+   * Only HTTPS URLs are allowed (enforced in the schema parser and here).
+   */
+  ipcMain.handle('shell:open-external', async (_, url: string) => {
+    if (!/^https:\/\//i.test(url)) {
+      return { success: false, error: 'Only https:// URLs are allowed.' };
+    }
+    try {
+      await shell.openExternal(url);
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: String(err) };
+    }
+  });
+
+  // ─── File Explorer IPC (safe) ───────────────────────────────────────────
+
+  ipcMain.handle('fs:show-open-dialog', async (_event, opts: {
+    agentId?: string | null;
+    properties?: Array<'openFile'|'openDirectory'|'multiSelections'|'showHiddenFiles'>;
+    defaultPath?: string;
+  }) => {
+    try {
+      const defaultPath = opts.defaultPath || (opts.agentId ? agentDir(opts.agentId) : pinsrRoot());
+      const res = await dialog.showOpenDialog(mainWindow!, {
+        defaultPath,
+        properties: opts.properties ?? ['openFile'],
+      });
+      if (res.canceled) return { canceled: true, paths: [] };
+
+      const results: Array<Record<string, any>> = [];
+      const workspaceRoot = opts.agentId ? await fs.promises.realpath(agentDir(opts.agentId)) : await fs.promises.realpath(pinsrRoot());
+
+      for (const p of res.filePaths) {
+        try {
+          const real = await fs.promises.realpath(p);
+          const stat = await fs.promises.stat(real);
+          const isInside = real === workspaceRoot || real.startsWith(workspaceRoot + require('path').sep);
+          const rel = isInside ? path.relative(workspaceRoot, real).split(path.sep).join('/') || '.' : undefined;
+          results.push({
+            path: p,
+            realpath: real,
+            relpath: rel,
+            isDirectory: stat.isDirectory(),
+            size: stat.size,
+            mtime: stat.mtime.toISOString(),
+            insideWorkspace: isInside,
+          });
+        } catch (err) {
+          results.push({ path: p, error: String(err) });
+        }
+      }
+
+      return { canceled: false, paths: results };
+    } catch (err) {
+      return { canceled: true, error: String(err), paths: [] };
+    }
+  });
+
+  ipcMain.handle('fs:list-directory', async (_event, agentId: string | null, dirPath: string) => {
+    try {
+      const workspaceRoot = agentId ? await fs.promises.realpath(agentDir(agentId)) : await fs.promises.realpath(pinsrRoot());
+      const resolved = require('path').resolve(agentId ? agentDir(agentId) : pinsrRoot(), dirPath);
+      const real = await fs.promises.realpath(resolved);
+      const inside = real === workspaceRoot || real.startsWith(workspaceRoot + require('path').sep);
+      if (!inside) {
+        return { success: false, error: 'Requested directory is outside agent workspace', path: real };
+      }
+      const entries = await fs.promises.readdir(real, { withFileTypes: true });
+      const items = await Promise.all(entries.map(async (e) => {
+        const child = require('path').join(real, e.name);
+        const stat = await fs.promises.stat(child);
+        return { name: e.name, isDirectory: e.isDirectory(), size: stat.size, mtime: stat.mtime.toISOString(), path: child };
+      }));
+      return { success: true, entries: items, path: real };
+    } catch (err) {
+      return { success: false, error: String(err) };
+    }
+  });
+
 }
 
 // ─── App Lifecycle ───────────────────────────────────────────────────────────

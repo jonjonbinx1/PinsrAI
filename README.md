@@ -222,6 +222,7 @@ During conversation, if the LLM outputs `[SKILL:skillName]{input}`, the harness 
 Skills are verified by comparing SHA-256 hashes of local files against a remote Git repository.
 
 - **Remote repo**: `https://github.com/jonjonbinx1/PinsrSkills.git` (configurable)
+- **Marketplace UI**: browse and install skills directly from the remote PinsrSkills repository within the application. Supports search, explorer view, and detailed metadata display.
 - **Verification results** are stored per-agent under `~/.pinsrAI/agents/<id>/verification/`
 
 ### Verification States
@@ -339,6 +340,22 @@ The UI provides:
 ### IPC Bridge
 
 The renderer communicates with the backend via a secure IPC bridge (`contextBridge`). All operations are available under `window.pinsrAI.*`.
+
+## Marketplace
+
+A new **Marketplace** tab exposes a searchable catalog of skills pulled from the remote
+PinsrSkills Git repository. Skills are organized by contributor (`<contributor>/<skill>`)
+and parsed on‑the‑fly to extract whatever YAML frontmatter is present. You can:
+
+1. Search across any metadata field with partial/fuzzy matching.
+2. Browse contributors in an explorer tree and select individual skills.
+3. View full metadata and description for a skill.
+4. Install the skill into your project; the directory structure in `./skills` will
+   mirror the remote repo (contributor folders are preserved).
+
+The marketplace is designed to gracefully handle missing or evolving frontmatter
+fields, and new metadata will automatically surface in the UI without breaking anything.
+
 
 ---
 

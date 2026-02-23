@@ -2,9 +2,13 @@
  * skillTypes.ts — Type definitions for the skill system.
  */
 
+import type { SkillUiSchema } from './skillUiSchema';
+
 export interface SkillMetadata {
   /** Unique skill name (derived from frontmatter or folder name) */
   name: string;
+  /** Contributor/owner of the skill (used for repo pathing) */
+  contributor: string;
   /** Semantic version */
   version: string;
   /** Human-readable description */
@@ -36,6 +40,11 @@ export interface SkillDefinition {
   valid: boolean;
   /** Validation errors, if any */
   validationErrors: string[];
+  /**
+   * Declarative UI schema parsed from the skill's `ui` frontmatter section.
+   * Undefined if the skill did not declare a `ui` section (backwards-compat).
+   */
+  uiSchema?: SkillUiSchema;
 }
 
 export type VerificationStatus = 'verified' | 'unverified' | 'quarantined' | 'trusted';

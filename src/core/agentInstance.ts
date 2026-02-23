@@ -18,6 +18,7 @@ import { MemoryStore } from './memoryStore';
 import { MemorySaveRequest, MemoryRecord } from './memoryTypes';
 import { Planner, Plan, LLMCallFn, PlannerContext } from './planner';
 import { Executor, StepResult, ExecutionContext } from './executor';
+import { normalizeToolOutput, groupErrors } from './contextBuilder';
 import * as os from 'os';
 
 // ─── Reasoning helpers ────────────────────────────────────────────────────────
@@ -55,6 +56,31 @@ export class AgentInstance {
     this.config = loadAgentConfig(agentId);
     this.soulLoader = new SoulLoader(agentId);
     this.logger = getAgentLogger(agentId);
+  }
+
+  /**
+   * If the assistant output is a machine-oriented JSON (e.g. { action, params }),
+   * extract a human-friendly message. Returns the original text when not
+   * recognized as machine JSON.
+   */
+  private sanitizeAssistantOutput(text: string): string {
+    if (typeof text !== 'string') return String(text);
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object') {
+        // If it's a machine action with a user-facing message, show that.
+        if (typeof parsed.params === 'object' && typeof parsed.params.message === 'string') {
+          return parsed.params.message;
+        }
+        if (typeof parsed.action === 'string') {
+          // Short readable fallback for generic actions.
+          return `[Machine action: ${parsed.action}]`;
+        }
+      }
+    } catch {
+      // not JSON — leave as-is
+    }
+    return text;
   }
 
   /** Start the agent instance. */
@@ -133,7 +159,17 @@ export class AgentInstance {
 
   /** Get conversation history. */
   getHistory(): ConversationMessage[] {
-    return [...this.conversationHistory];
+    // Normalize history for UI consumption:
+    // - Keep `skill` entries as-is when they are clearly skill outputs (start with "[Skill ").
+    // - If a `skill` entry does not follow the expected skill-output prefix, it's
+    //   likely assistant text that was stored under `skill` by mistake; present
+    //   it to the UI as an `assistant` message to avoid green-status styling.
+    return this.conversationHistory.map((m) => {
+      if (m.role === 'skill' && typeof m.content === 'string' && !m.content.startsWith('[Skill ')) {
+        return { ...m, role: 'assistant' } as ConversationMessage;
+      }
+      return { ...m } as ConversationMessage;
+    });
   }
 
   /**
@@ -205,7 +241,7 @@ export class AgentInstance {
     const reasoningCfg = this.config.reasoning;
     if (reasoningCfg?.enabled) {
       try {
-        const response = await this.runReasoningLoop(
+        const rawResponse = await this.runReasoningLoop(
           userMessage,
           messages,
           routingCtx,
@@ -213,16 +249,35 @@ export class AgentInstance {
           signal,
         );
 
-        this.conversationHistory.push({
-          id: uuidv4(),
-          role: 'assistant',
-          content: response,
-          timestamp: new Date(),
-          metadata: { reasoning: true },
-        });
+        // Sanitize the raw response for human consumption.
+        const sanitized = this.sanitizeAssistantOutput(rawResponse);
 
-        this.emit('message', { role: 'assistant', content: response });
-        return response;
+        // If the last stored message is the same raw response (often a raw
+        // final reflection), replace it with the sanitized text and emit once.
+        const lastIdx = this.conversationHistory.length - 1;
+        const lastMsg = this.conversationHistory[lastIdx];
+        const isDuplicateRaw = lastMsg && lastMsg.role === 'assistant' && lastMsg.content === rawResponse;
+
+        if (isDuplicateRaw) {
+          // Replace the raw reflection in-place with the sanitized text.
+          this.conversationHistory[lastIdx] = {
+            ...lastMsg,
+            content: sanitized,
+            metadata: { ...(lastMsg.metadata || {}), sanitized: true },
+          };
+          this.emit('message', { role: 'assistant', content: sanitized });
+        } else {
+          this.conversationHistory.push({
+            id: uuidv4(),
+            role: 'assistant',
+            content: sanitized,
+            timestamp: new Date(),
+            metadata: { reasoning: true, sanitized: true },
+          });
+          this.emit('message', { role: 'assistant', content: sanitized });
+        }
+
+        return rawResponse;
       } catch (err) {
         this.logger.error(`Reasoning loop failed, falling back to direct LLM call: ${err}`);
         // Fall through to the standard single-call path below.
@@ -296,16 +351,18 @@ export class AgentInstance {
         );
       }
 
-      // Add assistant response
+      // Sanitize assistant response to avoid surfacing machine JSON.
+      const sanitized = this.sanitizeAssistantOutput(responseContent);
+
       this.conversationHistory.push({
         id: uuidv4(),
         role: 'assistant',
-        content: responseContent,
+        content: sanitized,
         timestamp: new Date(),
-        metadata: { usage: result.usage },
+        metadata: { usage: result.usage, sanitized: sanitized !== responseContent },
       });
 
-      this.emit('message', { role: 'assistant', content: responseContent });
+      this.emit('message', { role: 'assistant', content: sanitized });
       return responseContent;
     } catch (err) {
       this.logger.error(`LLM call failed: ${err}`);
@@ -354,13 +411,27 @@ export class AgentInstance {
     const executor = new Executor(llmCallFn, this.logger);
 
     // ── 1. Plan generation ────────────────────────────────────────────────────
+    // Resolve soul prompt and runtime-reported skills so the planner receives
+    // a clean, fully seeded context (no conversation history).
+    const soulPrompt = this.soulLoader.getContent().raw ?? '';
+    const skillRegistry = getSkillRegistry();
+    const enabledSkills = skillRegistry.getEnabledSkills(this.config);
+    const availableSkills = enabledSkills.map((s) => ({
+      name: s.metadata.name,
+      description: s.metadata.description,
+      requiresCode: s.metadata.requiresCode ?? false,
+    }));
+
     const plannerCtx: PlannerContext = {
       agentId: this.id,
       memories: recalledMemories,
+      soulPrompt,
+      availableSkills,
     };
 
     throwIfAborted();
-    let plan = await planner.generatePlan(userMessage, plannerCtx, contextMessages);
+    // generatePlan now uses a clean, history-free context (see contextBuilder).
+    let plan = await planner.generatePlan(userMessage, plannerCtx);
 
     // ── 2. Pre-execution reflection passes ────────────────────────────────────
     if (!limitReached(0, maxReflection)) {
@@ -375,6 +446,10 @@ export class AgentInstance {
     // ── 3. Step-by-step execution + verification ──────────────────────────────
     const executionHistory: StepResult[] = [];
 
+    // Track last tool call/result for the executor context window.
+    let lastToolCall: string | undefined;
+    let lastToolResult: string | undefined;
+
     // Work through plan steps; the plan may grow/shrink due to revisions.
     let stepIndex = 0;
     while (stepIndex < plan.steps.length) {
@@ -383,28 +458,132 @@ export class AgentInstance {
       const execCtx: ExecutionContext = {
         agentId: this.id,
         conversationMessages: contextMessages,
+        lastToolCall,
+        lastToolResult,
       };
 
       // Execute the step (with retry support).
       throwIfAborted();
-      let stepResult = await executor.executeStep(step, execCtx);
 
-      // Run any skill invocations embedded in the raw output.
-      if (stepResult.rawOutput) {
-        const resolved = await this.resolveSkillInvocations(
-          stepResult.rawOutput,
-          routingCtx,
-        );
-        if (resolved !== stepResult.rawOutput) {
-          stepResult = { ...stepResult, output: resolved, rawOutput: resolved };
-          // Persist the skill result into conversation context.
+      // If the planner indicated a specific skill to use, invoke it directly
+      // rather than asking the LLM to perform the action. This makes the
+      // plan actionable and prevents the model from fabricating tool calls.
+      let stepResult: StepResult;
+      if (step.skillHint) {
+        this.logger.info(`Executing hinted skill for step ${stepIndex + 1}: ${step.skillHint}`);
+        try {
+          const skillOutput = await this.handleSkillInvocation(
+            step.skillHint,
+            '{}',
+            '',
+            routingCtx,
+            undefined,
+          );
+
+          const normalizedOutput = normalizeToolOutput(skillOutput);
+
+          stepResult = {
+            stepId: step.id,
+            stepDescription: step.description,
+            success: true,
+            output: normalizedOutput,
+            rawOutput: skillOutput,
+          };
+
+          // Update last-tool tracking and persist into history.
+          lastToolCall = step.description;
+          lastToolResult = normalizedOutput;
+
           this.conversationHistory.push({
             id: uuidv4(),
             role: 'skill',
-            content: resolved,
+            content: `[Skill ${step.skillHint} output]: ${normalizedOutput}`,
             timestamp: new Date(),
-            metadata: { reasoning: true, stepId: step.id },
+            metadata: { reasoning: true, stepId: step.id, skill: step.skillHint },
           });
+
+          // Re-plan immediately after a tool call to ensure subsequent steps
+          // are derived from the updated state.
+          throwIfAborted();
+          this.logger.info(
+            `[AgentInstance] Re-planning after direct skill execution at step ${stepIndex + 1} for agent=${this.id}`,
+          );
+          try {
+            const freshPlan = await planner.generatePlan(userMessage, {
+              ...plannerCtx,
+              memories: [
+                ...(plannerCtx.memories ?? []),
+                `[Tool result for "${step.description}"]: ${normalizedOutput}`,
+              ],
+            });
+            const executedSteps = plan.steps.slice(0, stepIndex + 1);
+            plan = {
+              ...freshPlan,
+              originalQuery: plan.originalQuery,
+              steps: [...executedSteps, ...freshPlan.steps],
+            };
+          } catch (replanErr) {
+            this.logger.warn(`[AgentInstance] Re-plan failed after direct skill: ${replanErr}`);
+          }
+        } catch (err) {
+          const errorMsg = String(err);
+          stepResult = {
+            stepId: step.id,
+            stepDescription: step.description,
+            success: false,
+            error: errorMsg,
+          };
+        }
+      } else {
+        stepResult = await executor.executeStep(step, execCtx);
+
+        // Run any skill invocations embedded in the raw output.
+        if (stepResult.rawOutput) {
+          const resolved = await this.resolveSkillInvocations(stepResult.rawOutput, routingCtx);
+          if (resolved !== stepResult.rawOutput) {
+            // Normalize output before storing — strip ANSI, truncate, collapse stack traces.
+            const normalizedOutput = normalizeToolOutput(resolved);
+            stepResult = { ...stepResult, output: normalizedOutput, rawOutput: resolved };
+
+            // Update last-tool tracking for the next executor context window.
+            lastToolCall = step.description;
+            lastToolResult = normalizedOutput;
+
+            // Persist the normalized skill result into conversation context.
+            this.conversationHistory.push({
+              id: uuidv4(),
+              role: 'skill',
+              content: `[Skill output]: ${normalizedOutput}`,
+              timestamp: new Date(),
+              metadata: { reasoning: true, stepId: step.id },
+            });
+
+            // Re-plan as above
+            throwIfAborted();
+            this.logger.info(
+              `[AgentInstance] Re-planning after tool execution at step ${stepIndex + 1} ` +
+                `for agent=${this.id}`,
+            );
+            try {
+              const freshPlan = await planner.generatePlan(userMessage, {
+                ...plannerCtx,
+                memories: [
+                  ...(plannerCtx.memories ?? []),
+                  `[Tool result for "${step.description}"]: ${normalizedOutput}`,
+                ],
+              });
+              const executedSteps = plan.steps.slice(0, stepIndex + 1);
+              plan = {
+                ...freshPlan,
+                originalQuery: plan.originalQuery,
+                steps: [...executedSteps, ...freshPlan.steps],
+              };
+            } catch (replanErr) {
+              this.logger.warn(
+                `[AgentInstance] Re-plan after tool call failed (continuing with existing plan): ${replanErr}`,
+              );
+            }
+          }
         }
       }
 
@@ -486,6 +665,8 @@ export class AgentInstance {
     const finalExecCtx: ExecutionContext = {
       agentId: this.id,
       conversationMessages: contextMessages,
+      lastToolCall,
+      lastToolResult,
     };
 
     throwIfAborted();
@@ -499,6 +680,22 @@ export class AgentInstance {
       }).catch((e) => this.logger.warn(`Final reflection memory save failed: ${e}`));
     }
 
+    // If the final reflection could not be parsed as structured JSON,
+    // surface the raw LLM output as an assistant message so the chat UI
+    // still shows the model's final thoughts.
+    if (finalResult.parseFailed && finalResult.rawReflection) {
+      const raw = finalResult.rawReflection;
+      this.conversationHistory.push({
+        id: uuidv4(),
+        role: 'assistant',
+        content: raw,
+        timestamp: new Date(),
+        metadata: { finalReflectionRaw: true },
+      });
+      // Do not emit here — let the canonical emission point in `processMessage()`
+      // handle notifying listeners to avoid duplicate final outputs.
+    }
+
     // ── Assemble final response ───────────────────────────────────────────────
     const lastSuccessful = [...executionHistory].reverse().find((s) => s.success);
     const responseText =
@@ -507,6 +704,14 @@ export class AgentInstance {
       'I completed the requested task.';
 
     const suffix: string[] = [];
+
+    // Attach a compact grouped-error block when any steps failed.
+    const errorSummary = groupErrors(executionHistory);
+    if (errorSummary) {
+      this.logger.warn(`[AgentInstance] Execution had failures:\n${errorSummary}`);
+      suffix.push(`\n\n⚠ Some steps encountered errors:\n${errorSummary}`);
+    }
+
     if (!finalResult.satisfied && finalResult.unresolvedIssues.length > 0) {
       suffix.push(`\n\n⚠ Unresolved: ${finalResult.unresolvedIssues.join('; ')}`);
     }
@@ -593,7 +798,48 @@ export class AgentInstance {
     fullMatch?: string,
   ): Promise<string> {
     const registry = getSkillRegistry();
-    const skill = registry.get(skillName);
+    // Resolve skill — prefer exact contributor/name keys; handle ambiguity when multiple contributors share the same skill name
+    let resolvedKey = skillName;
+    let skill = registry.get(resolvedKey);
+
+    if (!skill && !skillName.includes('/')) {
+      // multiple contributors may provide the same plain name — check for matches
+      const matches = registry.listAll().filter((s) => s.metadata.name === skillName);
+      if (matches.length > 1) {
+        // Ask the model to clarify which contributor it intended.
+        try {
+          const options = matches.map((m) => m.metadata.contributor).filter(Boolean);
+          const optLines = options.map((o, i) => `${i + 1}. ${o}`).join('\n');
+          const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+            { role: 'system', content: `You are a disambiguation assistant. Choose exactly one contributor name from the provided options.` },
+            {
+              role: 'user',
+              content:
+                `A plan attempted to invoke the skill "${skillName}" but multiple contributors provide it.\nOptions:\n${optLines}\n\nReply with the exact contributor name or the option number.`,
+            },
+          ];
+
+          const choice = await routeLLMCall({ messages }, routingCtx);
+          const reply = String(choice.content || '').trim();
+          let selected: string | undefined;
+          // match by exact name (case-insensitive)
+          selected = options.find((o) => o.toLowerCase() === reply.toLowerCase());
+          if (!selected) {
+            const idx = parseInt(reply, 10);
+            if (!isNaN(idx) && idx >= 1 && idx <= options.length) selected = options[idx - 1];
+          }
+
+          if (selected) {
+            resolvedKey = `${selected}/${skillName}`;
+            skill = registry.get(resolvedKey);
+          } else {
+            this.logger.warn(`Disambiguation reply not recognized: ${reply}`);
+          }
+        } catch (e) {
+          this.logger.warn(`Disambiguation LLM call failed: ${e}`);
+        }
+      }
+    }
 
     if (!skill) {
       this.logger.warn(`Skill "${skillName}" not found`);
@@ -650,6 +896,8 @@ export class AgentInstance {
         metadata: { skillName, ...result.metadata },
       });
 
+      // Notify listeners (renderer) about the skill output so the UI updates live.
+      this.emit('message', { role: 'skill', content: skillOutput });
       // Ask LLM to incorporate skill output
       const followUpMessages = this.conversationHistory.map((m) => ({
         role: m.role === 'skill' ? ('assistant' as const) : (m.role as 'system' | 'user' | 'assistant'),
@@ -694,6 +942,8 @@ export class AgentInstance {
         metadata: { skillName, exitCode: execResult.exitCode, durationMs: execResult.durationMs },
       });
 
+      // Notify listeners (renderer) about the skill output so the UI updates live.
+      this.emit('message', { role: 'skill', content: skillOutput });
       const followUpMessages = this.conversationHistory.map((m) => ({
         role: m.role === 'skill' ? ('assistant' as const) : (m.role as 'system' | 'user' | 'assistant'),
         content: m.content,
@@ -736,6 +986,8 @@ export class AgentInstance {
         metadata: { skillName },
       });
 
+      // Notify listeners (renderer) about the skill output so the UI updates live.
+      this.emit('message', { role: 'skill', content: `[Skill ${skillName} output]: ${followUp.content}` });
       return followUp.content;
     }
   }

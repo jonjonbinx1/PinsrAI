@@ -8,6 +8,7 @@ import * as path from 'path';
 import matter from 'gray-matter';
 import { localSkillsDir, userSkillsDir, agentSkillsDir } from '../core/pinsrPaths';
 import { SkillMetadata, SkillDefinition } from './skillTypes';
+import { parseUiSchema, SkillUiSchema } from './skillUiSchema';
 import { getSystemLogger } from '../core/logging';
 
 /**
@@ -36,6 +37,7 @@ export function parseSkillMd(skillMdPath: string, folderPath: string): SkillDefi
   // Build metadata with defaults
   const metadata: SkillMetadata = {
     name: data.name || path.basename(folderPath),
+    contributor: data.contributor || '',
     version: data.version || '0.0.0',
     description: data.description || '',
     requiresCode: data.requires_code === true,
@@ -50,6 +52,9 @@ export function parseSkillMd(skillMdPath: string, folderPath: string): SkillDefi
   if (!metadata.name) {
     errors.push('Missing required field: name');
   }
+  if (!metadata.contributor) {
+    errors.push('Missing required field: contributor');
+  }
 
   // If requires_code, ensure entrypoint exists
   if (metadata.requiresCode) {
@@ -63,6 +68,16 @@ export function parseSkillMd(skillMdPath: string, folderPath: string): SkillDefi
     }
   }
 
+  // Parse optional declarative UI schema
+  let uiSchema: SkillUiSchema | undefined;
+  if (data.ui !== undefined) {
+    const { schema, errors: uiErrors } = parseUiSchema(data.ui);
+    uiSchema = schema;
+    for (const uiErr of uiErrors) {
+      errors.push(`UI schema: ${uiErr}`);
+    }
+  }
+
   return {
     metadata,
     prompt: parsed.content.trim(),
@@ -70,6 +85,7 @@ export function parseSkillMd(skillMdPath: string, folderPath: string): SkillDefi
     skillMdPath,
     valid: errors.length === 0,
     validationErrors: errors,
+    uiSchema,
   };
 }
 
@@ -87,43 +103,55 @@ export function discoverSkills(agentId?: string): SkillDefinition[] {
 
   const skillsMap = new Map<string, SkillDefinition>();
 
+  // helper to recursively collect folders containing a skill.md
+  function collectSkillFolders(root: string): string[] {
+    const results: string[] = [];
+    if (!fs.existsSync(root)) return results;
+    const entries = fs.readdirSync(root, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const fullPath = path.join(root, entry.name);
+      const skillMdPath = path.join(fullPath, 'skill.md');
+      if (fs.existsSync(skillMdPath)) {
+        results.push(fullPath);
+      } else {
+        results.push(...collectSkillFolders(fullPath));
+      }
+    }
+    return results;
+  }
+
   for (const dir of dirs) {
     if (!dir || !fs.existsSync(dir)) {
       logger.debug(`Skipping skills dir (not exists): ${dir}`);
       continue;
     }
 
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-
-      const folderPath = path.join(dir, entry.name);
+    const skillFolders = collectSkillFolders(dir);
+    for (const folderPath of skillFolders) {
       const skillMdPath = path.join(folderPath, 'skill.md');
-
-      if (!fs.existsSync(skillMdPath)) {
-        logger.debug(`Skipping folder ${entry.name} in ${dir}: no skill.md found`);
-        continue;
-      }
-
       try {
         const skill = parseSkillMd(skillMdPath, folderPath);
         const name = skill.metadata.name;
-
-        // If a skill with this name is already present from a higher-precedence dir, skip.
-        if (skillsMap.has(name)) {
-          logger.info(`Skipping skill ${name} from ${dir}: higher-precedence copy already loaded`);
+        // Skip invalid skills or those missing contributor (enforce contributor tagging)
+        if (!skill.valid) {
+          logger.warn(`Skipping invalid skill ${name} from ${dir}: ${skill.validationErrors.join('; ')}`);
           continue;
         }
 
-        if (skill.valid) {
-          logger.info(`Loaded skill: ${skill.metadata.name} v${skill.metadata.version} (from ${dir})`);
-        } else {
-          logger.warn(
-            `Skill ${skill.metadata.name} has validation errors: ${skill.validationErrors.join('; ')}`,
-          );
+        if (!skill.metadata.contributor || skill.metadata.contributor.trim() === '') {
+          logger.warn(`Skipping skill ${name} from ${dir}: missing contributor frontmatter`);
+          continue;
         }
 
-        skillsMap.set(name, skill);
+        const key = `${skill.metadata.contributor}/${skill.metadata.name}`;
+        if (skillsMap.has(key)) {
+          logger.info(`Skipping skill ${key} from ${dir}: higher-precedence copy already loaded`);
+          continue;
+        }
+
+        logger.info(`Loaded skill: ${key} v${skill.metadata.version} (from ${dir})`);
+        skillsMap.set(key, skill);
       } catch (err) {
         logger.error(`Failed to load skill from ${folderPath}: ${err}`);
       }
@@ -136,6 +164,7 @@ export function discoverSkills(agentId?: string): SkillDefinition[] {
 function emptyMetadata(name: string): SkillMetadata {
   return {
     name,
+    contributor: '',
     version: '0.0.0',
     description: '',
     requiresCode: false,

@@ -33,8 +33,17 @@ contextBridge.exposeInMainWorld('pinsrAI', {
     getVerificationStatus: (agentId: string) =>
       ipcRenderer.invoke('skills:verification-status', agentId),
     setDecision: (agentId: string, skillName: string, decision: string) =>
-      ipcRenderer.invoke('skills:set-decision', agentId, skillName, decision),
-  },
+      ipcRenderer.invoke('skills:set-decision', agentId, skillName, decision),    // ─ UI Config ────────────────────────────────────────────────
+    getUiConfig: (skillName: string, agentId?: string) =>
+      ipcRenderer.invoke('skills:get-ui-config', skillName, agentId),
+    saveUiConfig: (
+      skillName: string,
+      scope: 'global' | 'agent',
+      agentId: string | null,
+      values: Record<string, unknown>,
+    ) => ipcRenderer.invoke('skills:save-ui-config', skillName, scope, agentId, values),
+    invokeAction: (actionId: string, skillName: string, agentId: string | null) =>
+      ipcRenderer.invoke('skills:ui-action', actionId, skillName, agentId),  },
 
   // ─── Config Operations ──────────────────────────────────────────────────
   config: {
@@ -55,6 +64,14 @@ contextBridge.exposeInMainWorld('pinsrAI', {
     ipcRenderer.on('agent:message', handler);
     return () => ipcRenderer.removeListener('agent:message', handler);
   },
+
+  // ─── Marketplace ─────────────────────────────────────────────────────────
+  marketplace: {
+    list: () => ipcRenderer.invoke('marketplace:list'),
+    refresh: () => ipcRenderer.invoke('marketplace:refresh'),
+    install: (relativePath: string) => ipcRenderer.invoke('marketplace:install', relativePath),
+  },
+
   // ─── Secrets ────────────────────────────────────────────────────────────
   secrets: {
     list: () => ipcRenderer.invoke('secrets:list'),
@@ -62,4 +79,14 @@ contextBridge.exposeInMainWorld('pinsrAI', {
     set: (provider: string, data: any) => ipcRenderer.invoke('secrets:set', provider, data),
     remove: (provider: string) => ipcRenderer.invoke('secrets:remove', provider),
   },
-});
+  // ─── File system / Explorer (safe) ─────────────────────────────────────
+  fs: {
+    showOpenDialog: (opts: { agentId?: string | null; properties?: string[]; defaultPath?: string }) =>
+      ipcRenderer.invoke('fs:show-open-dialog', opts),
+    listDirectory: (agentId: string | null, dirPath: string) => ipcRenderer.invoke('fs:list-directory', agentId, dirPath),
+  },
+  // ─── Shell ─────────────────────────────────────────────────────
+  shell: {
+    /** Open an https:// URL in the default system browser. */
+    openExternal: (url: string) => ipcRenderer.invoke('shell:open-external', url),
+  },});

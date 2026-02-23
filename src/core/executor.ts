@@ -10,6 +10,7 @@
 
 import * as winston from 'winston';
 import { Plan, PlanStep, LLMCallFn, parsePlanText } from './planner';
+import { buildExecutorMessages, normalizeToolOutput, repairReflectionJSON } from './contextBuilder';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -48,13 +49,27 @@ export interface FinalReflectionResult {
   proposedFollowUps: string[];
   saveMemory?: { content: string; tags: string[] };
   notes?: string;
+  /** Raw final-reflection text when structured parsing failed. */
+  rawReflection?: string;
+  /** True when the LLM output could not be parsed as JSON. */
+  parseFailed?: boolean;
 }
 
 /** Context threaded through execution operations. */
 export interface ExecutionContext {
   agentId: string;
-  /** Full conversation history for LLM context. */
+  /** Recent conversation messages (windowed by contextBuilder). */
   conversationMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+  /**
+   * Description of the most recent tool / skill call (one line).
+   * Injected into step-execution context as a single assistant turn.
+   */
+  lastToolCall?: string;
+  /**
+   * Normalised output from the most recent tool / skill call.
+   * Injected into step-execution context as a single system turn.
+   */
+  lastToolResult?: string;
 }
 
 // ─── Prompts ─────────────────────────────────────────────────────────────────
@@ -117,6 +132,10 @@ export class Executor {
   /**
    * Execute a single plan step.
    *
+   * Uses a *bounded* message window (via contextBuilder) so the LLM never
+   * receives unbounded conversation history.  The last tool call and tool
+   * result are injected as discrete turns when present.
+   *
    * The raw LLM output is returned in `rawOutput` so the calling layer
    * (agentInstance) can detect and dispatch any skill invocations embedded
    * in the response.
@@ -127,9 +146,16 @@ export class Executor {
         `for agent=${context.agentId}`,
     );
 
+    // Build a bounded window; inject last tool call/result if available.
+    const windowedMessages = buildExecutorMessages({
+      conversationMessages: context.conversationMessages,
+      lastToolCall: context.lastToolCall,
+      lastToolResult: context.lastToolResult,
+    });
+
     const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
       { role: 'system', content: STEP_SYSTEM_PROMPT },
-      ...context.conversationMessages,
+      ...windowedMessages,
       {
         role: 'user',
         content:
@@ -329,14 +355,50 @@ export class Executor {
     const parsed = tryParseJSON<FinalReflectResponse>(raw);
 
     if (!parsed) {
+      // Attempt to repair the JSON before giving up.
       this.logger.warn(
-        `[Executor] Could not parse final reflection response. Raw: ${raw.slice(0, 200)}`,
+        `[Executor] Could not parse final reflection response; attempting repair. ` +
+          `Raw: ${raw.slice(0, 200)}`,
       );
+      const repaired = repairReflectionJSON(raw);
+      if (repaired) {
+        this.logger.info(`[Executor] Final reflection JSON repaired successfully.`);
+        const out: FinalReflectionResult = {
+          satisfied: typeof repaired.satisfied === 'boolean' ? repaired.satisfied : true,
+          unresolvedIssues: Array.isArray(repaired.unresolvedIssues)
+            ? (repaired.unresolvedIssues as string[])
+            : [],
+          proposedFollowUps: Array.isArray(repaired.proposedFollowUps)
+            ? (repaired.proposedFollowUps as string[])
+            : [],
+          saveMemory:
+            repaired.saveMemory && typeof repaired.saveMemory === 'object'
+              ? (repaired.saveMemory as { content: string; tags: string[] })
+              : undefined,
+          notes: typeof repaired.notes === 'string' ? repaired.notes : undefined,
+        };
+        this.logger.info(
+          `[Executor] Final reflection (repaired): satisfied=${out.satisfied}`,
+        );
+        return out;
+      }
+
+      // Repair failed — surface a sanitized fallback (never leak planner JSON).
+      this.logger.warn(
+        `[Executor] Final reflection repair failed. Surfacing sanitized fallback.`,
+      );
+      // Strip any JSON-looking fragments and limit length before surfacing.
+      const sanitizedRaw = raw
+        .replace(/\{[^}]{0,800}\}/gs, '[internal structure omitted]')
+        .slice(0, 500)
+        .trim();
       return {
         satisfied: true,
         unresolvedIssues: [],
         proposedFollowUps: [],
-        notes: 'Final reflection response unparseable.',
+        notes: 'Final reflection response could not be parsed.',
+        rawReflection: sanitizedRaw,
+        parseFailed: true,
       };
     }
 

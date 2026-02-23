@@ -37,6 +37,20 @@ export class SoulLoader {
       const raw = fs.readFileSync(soulPath, 'utf-8');
       this.content = { raw, loadedAt: new Date() };
       logger.info(`Loaded SOUL.md (${raw.length} chars)`);
+
+      // Warn when SOUL.md contains skill invocation syntax.  SOUL.md defines
+      // *personality and rules*, not actions.  Skill markers inside SOUL.md
+      // will be forwarded verbatim to the LLM as part of the system prompt and
+      // may cause the model to emit unintended tool calls.
+      const skillPattern = /\[SKILL:/i;
+      if (skillPattern.test(raw)) {
+        logger.warn(
+          'SOUL.md contains [SKILL:...] invocation syntax. ' +
+            'Skill invocations inside SOUL.md are not executed and may confuse the model. ' +
+            'Move any skill instructions to the agent config or skill definitions.',
+        );
+      }
+
       return this.content;
     } catch (err) {
       logger.error(`Failed to load SOUL.md: ${err}`);

@@ -79,6 +79,16 @@ export function skillsRemoteCacheDir(): string {
   return path.join(pinsrRoot(), 'cache', 'skills-remote');
 }
 
+/** ~/.pinsrAI/skill-config/ — global per-skill UI config directory */
+export function globalSkillConfigDir(): string {
+  return path.join(pinsrRoot(), 'skill-config');
+}
+
+/** ~/.pinsrAI/agents/<agentId>/skill-config/ — per-agent per-skill UI config directory */
+export function agentSkillConfigDir(agentId: string): string {
+  return path.join(agentDir(agentId), 'skill-config');
+}
+
 /** Project-local /skills/ directory */
 export function localSkillsDir(): string {
   return path.join(process.cwd(), 'skills');
@@ -112,6 +122,7 @@ export function ensureBaseDirs(): void {
   ensureDir(providersDir());
   ensureDir(secretsDir());
   ensureDir(path.join(pinsrRoot(), 'cache'));
+  ensureDir(globalSkillConfigDir());
 }
 
 /**

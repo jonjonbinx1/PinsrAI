@@ -6,7 +6,8 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import simpleGit, { SimpleGit } from 'simple-git';
-import { skillsRemoteCacheDir, ensureDir, localSkillsDir } from '../core/pinsrPaths';
+import { skillsRemoteCacheDir, ensureDir, localSkillsDir, userSkillsDir } from '../core/pinsrPaths';
+import matter from 'gray-matter';
 import { loadGlobalConfig } from '../core/config';
 import { hashSkillFolder } from './skillHashing';
 import { VerificationRecord, VerificationStatus } from './skillTypes';
@@ -55,8 +56,15 @@ export async function syncRemoteSkillsRepo(): Promise<string> {
  * Verify a single skill by comparing local and remote hashes.
  */
 export function verifySkill(skillName: string, localFolder: string): VerificationRecord {
+  // skillName may be a path like "contributor/skill". Use it directly when constructing
+  // the remote path so that nested structure is supported.
   const cacheDir = skillsRemoteCacheDir();
-  const remoteFolder = path.join(cacheDir, skillName);
+  const REMOTE_SUBPATH = 'pinsr';
+  let remoteFolder = path.join(cacheDir, REMOTE_SUBPATH, skillName);
+  if (!fs.existsSync(remoteFolder)) {
+    // fallback to repo root layout
+    remoteFolder = path.join(cacheDir, skillName);
+  }
 
   const localHash = hashSkillFolder(localFolder);
 
@@ -87,25 +95,40 @@ export function verifySkill(skillName: string, localFolder: string): Verificatio
 /**
  * Verify all local skills against the remote repo.
  */
-export function verifyAllSkills(skillsDir?: string): Map<string, VerificationRecord> {
-  const dir = skillsDir || localSkillsDir();
-  const results = new Map<string, VerificationRecord>();
 
+// Helper: recursively find skill folders beneath `dir` and return their paths
+function collectSkillFolders(dir: string, baseRel = ''): Array<{ relative: string; folderPath: string }> {
+  const results: Array<{ relative: string; folderPath: string }> = [];
   if (!fs.existsSync(dir)) return results;
-
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const folderPath = path.join(dir, entry.name);
-    const skillMdPath = path.join(folderPath, 'skill.md');
-    if (!fs.existsSync(skillMdPath)) continue;
+    const rel = baseRel ? `${baseRel}/${entry.name}` : entry.name;
+    const fullPath = path.join(dir, entry.name);
+    const skillMd = path.join(fullPath, 'skill.md');
+    if (fs.existsSync(skillMd)) {
+      results.push({ relative: rel.replace(/\\/g, '/'), folderPath: fullPath });
+    } else {
+      // dive deeper in case of contributor/skill structure
+      results.push(...collectSkillFolders(fullPath, rel));
+    }
+  }
+  return results;
+}
 
-    const record = verifySkill(entry.name, folderPath);
-    results.set(entry.name, record);
+export function verifyAllSkills(skillsDir?: string): Map<string, VerificationRecord> {
+  const dir = skillsDir || userSkillsDir();
+  const results = new Map<string, VerificationRecord>();
+
+  const skillFolders = collectSkillFolders(dir);
+  for (const { relative, folderPath } of skillFolders) {
+    const record = verifySkill(relative, folderPath);
+    results.set(relative, record);
   }
 
   return results;
 }
+
 
 /**
  * Pull updated skills from remote into the local /skills/ directory.
@@ -113,50 +136,128 @@ export function verifyAllSkills(skillsDir?: string): Map<string, VerificationRec
  */
 export async function pullSkillUpdates(skillsDir?: string): Promise<string[]> {
   const logger = getSystemLogger();
-  const dir = skillsDir || localSkillsDir();
+  // By default, update the user's skills directory (~/.pinsrAI/skills), not the project ./skills
+  const dir = skillsDir || userSkillsDir();
   const cacheDir = skillsRemoteCacheDir();
   const updated: string[] = [];
 
-  if (!fs.existsSync(cacheDir)) {
+  const REMOTE_SUBPATH = 'pinsr';
+  const remoteRoot = path.join(cacheDir, REMOTE_SUBPATH);
+  if (!fs.existsSync(cacheDir) && !fs.existsSync(remoteRoot)) {
     logger.warn('Remote skills cache not found. Run sync first.');
     return updated;
   }
 
-  if (!fs.existsSync(dir)) return updated;
-
-  const localEntries = fs.readdirSync(dir, { withFileTypes: true });
-  for (const entry of localEntries) {
-    if (!entry.isDirectory()) continue;
-
-    const localFolder = path.join(dir, entry.name);
-    const remoteFolder = path.join(cacheDir, entry.name);
-
-    if (!fs.existsSync(remoteFolder)) continue;
-
-    const localHash = hashSkillFolder(localFolder);
-    const remoteHash = hashSkillFolder(remoteFolder);
-
-    if (localHash !== remoteHash) {
-      logger.info(`Updating skill: ${entry.name}`);
-      // Remove local and copy remote
-      fs.rmSync(localFolder, { recursive: true, force: true });
-      copyDirSync(remoteFolder, localFolder);
-      updated.push(entry.name);
+  // Ensure user skills dir exists so we can copy remote skills into it
+  if (!fs.existsSync(dir)) {
+    try {
+      ensureDir(dir);
+    } catch (e) {
+      logger.warn(`Failed to create user skills dir ${dir}: ${e}`);
+      return updated;
     }
   }
 
-  // Also copy new skills from remote that don't exist locally
-  if (fs.existsSync(cacheDir)) {
-    const remoteEntries = fs.readdirSync(cacheDir, { withFileTypes: true });
-    for (const entry of remoteEntries) {
-      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-      const localFolder = path.join(dir, entry.name);
-      const remoteSkillMd = path.join(cacheDir, entry.name, 'skill.md');
-      if (!fs.existsSync(localFolder) && fs.existsSync(remoteSkillMd)) {
-        logger.info(`Adding new skill from remote: ${entry.name}`);
-        copyDirSync(path.join(cacheDir, entry.name), localFolder);
-        updated.push(entry.name);
+  // Build lists of skills with relative paths for both local and remote
+  const localSkills = collectSkillFolders(dir);
+  const remoteBase = fs.existsSync(remoteRoot) ? remoteRoot : cacheDir;
+  const remoteSkills = collectSkillFolders(remoteBase);
+
+  // Index local skills by skill name (from skill.md) to handle path differences
+  const localByName: Record<string, { relative: string; folderPath: string }> = {};
+  for (const l of localSkills) {
+    try {
+      const md = path.join(l.folderPath, 'skill.md');
+      if (fs.existsSync(md)) {
+        const data = matter(fs.readFileSync(md, 'utf-8')).data || {};
+        const name = data.name || l.relative.replace(/\\/g, '/');
+        const contributor = data.contributor || '';
+        const key = contributor ? `${contributor}/${name}` : name;
+        localByName[key] = l;
       }
+    } catch (e) {
+      logger.debug(`Failed to read local skill metadata for ${l.relative}: ${e}`);
+    }
+  }
+
+  // compare each remote skill to corresponding local folder
+  for (const { relative, folderPath: remoteFolder } of remoteSkills) {
+    // read remote skill name (if present)
+    let remoteName: string | undefined;
+    let remoteContributor: string | undefined;
+    let remoteSkillName: string | undefined;
+    try {
+      const md = path.join(remoteFolder, 'skill.md');
+      if (fs.existsSync(md)) {
+        const data = matter(fs.readFileSync(md, 'utf-8')).data || {};
+        const rname = data.name;
+        const rcontrib = data.contributor || '';
+        remoteContributor = rcontrib || undefined;
+        remoteSkillName = rname || undefined;
+        remoteName = rcontrib ? `${rcontrib}/${rname}` : rname;
+      }
+    } catch (e) {
+      logger.debug(`Failed to read remote skill metadata for ${relative}: ${e}`);
+    }
+
+    // Prefer matching by contributor/name; fallback to relative path
+    const localEntry = remoteName ? localByName[remoteName] : localSkills.find((l) => l.relative === relative);
+    // Determine destination folder: prefer existing localEntry, else place under contributor/name when contributor present
+    let destFolder: string;
+    if (localEntry) {
+      destFolder = localEntry.folderPath;
+    } else if (remoteContributor && remoteSkillName) {
+      destFolder = path.join(dir, remoteContributor, remoteSkillName);
+    } else {
+      destFolder = path.join(dir, relative);
+    }
+    if (localEntry) {
+      let shouldUpdate = false;
+      try {
+        const localHash = hashSkillFolder(localEntry.folderPath);
+        const remoteHash = hashSkillFolder(remoteFolder);
+        if (localHash !== remoteHash) {
+          shouldUpdate = true;
+        } else {
+          // Hashes match — still consider a version bump in frontmatter an update
+          try {
+            const localMd = path.join(localEntry.folderPath, 'skill.md');
+            const remoteMd = path.join(remoteFolder, 'skill.md');
+            if (fs.existsSync(localMd) && fs.existsSync(remoteMd)) {
+              const localRaw = fs.readFileSync(localMd, 'utf-8');
+              const remoteRaw = fs.readFileSync(remoteMd, 'utf-8');
+              const localVer = (matter(localRaw).data || {}).version || '';
+              const remoteVer = (matter(remoteRaw).data || {}).version || '';
+              if (localVer !== remoteVer) {
+                shouldUpdate = true;
+              }
+            }
+          } catch (e) {
+            logger.debug(`Version compare failed for ${relative}: ${e}`);
+          }
+        }
+      } catch (e) {
+        logger.debug(`Hash compare failed for ${relative}: ${e}`);
+        shouldUpdate = true;
+      }
+
+      if (shouldUpdate) {
+        logger.info(`Updating skill: ${remoteName ?? relative}`);
+        try {
+          fs.rmSync(destFolder, { recursive: true, force: true });
+        } catch (e) {
+          logger.debug(`Failed to remove existing folder ${destFolder}: ${e}`);
+        }
+        copyDirSync(remoteFolder, destFolder);
+        updated.push(remoteName ?? relative);
+      }
+    } else {
+      // skill exists remotely but not locally
+      const addName = remoteName ?? relative;
+      logger.info(`Adding new skill from remote: ${addName}`);
+      fs.mkdirSync(path.dirname(destFolder), { recursive: true });
+      copyDirSync(remoteFolder, destFolder);
+      updated.push(addName);
     }
   }
 

@@ -4,6 +4,7 @@
 
 import React, { useState, useEffect } from 'react';
 import type { SkillInfo } from '../types';
+import { SkillConfigPanel } from './SkillConfigPanel';
 
 interface Props {
   selectedAgentId: string | null;
@@ -132,6 +133,7 @@ export function SkillManagementView({ selectedAgentId }: Props): React.JSX.Eleme
   const [skills, setSkills] = useState<SkillInfo[]>([]);
   const [verificationStatus, setVerificationStatus] = useState<Record<string, any>>({});
   const [loading, setLoading] = useState(false);
+  const [configuringSkill, setConfiguringSkill] = useState<SkillInfo | null>(null);
 
   useEffect(() => {
     loadSkills();
@@ -200,12 +202,21 @@ export function SkillManagementView({ selectedAgentId }: Props): React.JSX.Eleme
     await loadSkills();
   };
 
-  const getVerificationInfo = (skillName: string) => {
-    return verificationStatus[skillName];
+  const getVerificationInfo = (skill: any) => {
+    // prefer relative path if available, fallback to name
+    const key = skill.path || skill.name;
+    return verificationStatus[key];
   };
 
   return (
     <div style={styles.container}>
+      {configuringSkill && (
+        <SkillConfigPanel
+          skill={configuringSkill}
+          selectedAgentId={selectedAgentId}
+          onClose={() => setConfiguringSkill(null)}
+        />
+      )}
       <div style={styles.header}>
         <div style={styles.title}>Skills</div>
         <div style={styles.actionBtns}>
@@ -230,15 +241,26 @@ export function SkillManagementView({ selectedAgentId }: Props): React.JSX.Eleme
         </div>
       ) : (
         skills.map((skill) => {
-          const vInfo = getVerificationInfo(skill.name);
+          const displayId = skill.contributor && skill.contributor.trim() !== '' ? `${skill.contributor}/${skill.name}` : skill.name;
+          const vInfo = getVerificationInfo(displayId);
           const vStatus = vInfo?.status || 'unverified';
           const colors = statusColors[vStatus] || statusColors.unverified;
 
           return (
-            <div key={skill.name} style={styles.skillCard}>
+            <div key={displayId} style={styles.skillCard}>
               <div style={styles.skillHeader}>
                 <div>
                   <span style={styles.skillName}>{skill.name}</span>
+                  {skill.contributor && (
+                    <span style={{ ...styles.tag, marginLeft: '8px', background: '#2a2a4a', color: '#ccc' }}>
+                      {skill.contributor}
+                    </span>
+                  )}
+                  {skill.path && skill.path !== displayId && (
+                    <span style={{ ...styles.tag, marginLeft: '8px', background: '#2a2a4a', color: '#ccc' }}>
+                      {skill.path}
+                    </span>
+                  )}
                   <span style={styles.skillVersion}>v{skill.version}</span>
                   <span
                     style={{
@@ -251,15 +273,32 @@ export function SkillManagementView({ selectedAgentId }: Props): React.JSX.Eleme
                     {skill.requiresCode ? 'executable' : 'prompt-only'}
                   </span>
                 </div>
-                <span
-                  style={{
-                    ...styles.statusBadge,
-                    background: skill.valid ? '#1a3a1a' : '#3a1a1a',
-                    color: skill.valid ? '#44cc44' : '#ff5555',
-                  }}
-                >
-                  {skill.valid ? 'Valid' : 'Invalid'}
-                </span>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  {skill.uiSchema && (
+                    <button
+                      style={{
+                        ...styles.btn,
+                        background: '#2a2a4a',
+                        color: '#7c5cff',
+                        border: '1px solid #3a3a5a',
+                        fontSize: '11px',
+                        padding: '4px 10px',
+                      }}
+                      onClick={() => setConfiguringSkill(skill)}
+                    >
+                      ⚙ Configure
+                    </button>
+                  )}
+                  <span
+                    style={{
+                      ...styles.statusBadge,
+                      background: skill.valid ? '#1a3a1a' : '#3a1a1a',
+                      color: skill.valid ? '#44cc44' : '#ff5555',
+                    }}
+                  >
+                    {skill.valid ? 'Valid' : 'Invalid'}
+                  </span>
+                </div>
               </div>
 
               <div style={styles.skillDesc}>{skill.description}</div>

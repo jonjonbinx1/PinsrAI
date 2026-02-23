@@ -4,7 +4,8 @@
   "description": "Production-ready agentic harness with multi-agent orchestration, skill system, LLM routing, Discord integration, and Electron UI",
   "main": "dist/ui/electron-main.js",
   "scripts": {
-    "build": "tsc",
+    "rebuild-native": "npm rebuild better-sqlite3 || true",
+    "build": "npm run rebuild-native && tsc",
     "dev": "tsc --watch",
     "start": "npm run build:renderer && electron dist/ui/electron-main.js",
     "start:cli": "node dist/cli/index.js",

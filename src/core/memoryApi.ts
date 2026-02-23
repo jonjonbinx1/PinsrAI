@@ -7,6 +7,9 @@
 import { MemoryStore } from './memoryStore';
 import { SqlitePersistence } from './memoryPersistence/sqlitePersistence';
 import { SqliteVectorIndex } from './vectorIndex/sqliteVectorIndex';
+import { InMemoryPersistence } from './memoryPersistence/inMemoryPersistence';
+import { InMemoryVectorIndex } from './vectorIndex/inMemoryVectorIndex';
+import { getAgentLogger } from './logging';
 import { createEmbeddingClient } from './embeddingClient';
 import {
   MemoryRecord,
@@ -36,8 +39,25 @@ export async function getMemoryStore(
     return storeCache.get(agentId)!;
   }
 
-  const persistence = SqlitePersistence.forAgent(agentId);
-  const vectorIndex = SqliteVectorIndex.forAgent(agentId);
+  let persistence;
+  let vectorIndex;
+
+  try {
+    persistence = SqlitePersistence.forAgent(agentId);
+    vectorIndex = SqliteVectorIndex.forAgent(agentId);
+  } catch (err: any) {
+    const logger = getAgentLogger(agentId);
+    logger.warn(
+      'Memory store initialization failed (falling back to in-memory): ' +
+        (err?.message ?? String(err)),
+    );
+    logger.warn(
+      'If you see a native module ABI error for better-sqlite3, try `npm rebuild` or reinstalling dependencies.',
+    );
+
+    persistence = InMemoryPersistence.forAgent(agentId);
+    vectorIndex = InMemoryVectorIndex.forAgent(agentId);
+  }
 
   let embeddingClient: EmbeddingClient | null = null;
   if (options?.embeddingClient !== undefined) {
@@ -47,8 +67,8 @@ export async function getMemoryStore(
   }
 
   const store = new MemoryStore({
-    persistence,
-    vectorIndex,
+    persistence: persistence as unknown as SqlitePersistence,
+    vectorIndex: vectorIndex as unknown as SqliteVectorIndex,
     embeddingClient,
     config: options?.config,
   });

@@ -6,30 +6,86 @@
 import { SkillDefinition, VerificationRecord, VerificationStatus, SkillInvokeInput, SkillInvokeResult } from '../skills/skillTypes';
 import * as os from 'os';
 import { discoverSkills } from '../skills/skillLoader';
+import { pullSkillUpdates, syncRemoteSkillsRepo } from '../skills/skillVerifier';
+import { loadGlobalConfig } from './config';
+import { localSkillsDir, userSkillsDir } from './pinsrPaths';
 import { invokeSkillSubprocess } from '../skills/skillExecutor';
 import { AgentConfig } from './config';
 import { getSystemLogger } from './logging';
 
 export class SkillRegistry {
   private skills = new Map<string, SkillDefinition>();
+  // Map skill 'name' -> primary key (contributor/name or name) to resolve plain-name lookups
+  private nameIndex = new Map<string, string>();
   private verificationRecords = new Map<string, VerificationRecord>();
 
   /** Load all skills from available skill directories.
    * Optional `agentId` makes the loader include agent-specific skills with higher precedence.
    */
-  loadSkills(agentId?: string): void {
+  async loadSkills(agentId?: string): Promise<void> {
     const logger = getSystemLogger();
     this.skills.clear();
+    this.nameIndex.clear();
+    // If this is a fresh project (no local skills), attempt to sync remote default skills
+    try {
+      // Check the user's skills directory (~/.pinsrAI/skills) to decide if we need to pull remote pinsr skills
+      const localDir = userSkillsDir();
+      let hasLocal = false;
+      try {
+        const entries = require('fs').readdirSync(localDir, { withFileTypes: true });
+        hasLocal = entries.some((e: any) => e.isDirectory());
+      } catch {
+        hasLocal = false;
+      }
+
+      // Decide whether to sync remote pinsr skills:
+      // - Always sync if local ./skills is empty (fresh project)
+      // - Otherwise only sync when verification.autoUpdate is enabled
+      const config = loadGlobalConfig();
+      const shouldAutoUpdate = !!(config?.verification && config.verification.enabled && config.verification.autoUpdate);
+      if (!hasLocal || shouldAutoUpdate) {
+        try {
+          await syncRemoteSkillsRepo();
+          try {
+            await pullSkillUpdates();
+          } catch (e) {
+            logger.debug(`pullSkillUpdates failed: ${e}`);
+          }
+        } catch (e) {
+          logger.debug(`Remote skill sync failed: ${e}`);
+        }
+      }
+    } catch (err) {
+      logger.debug(`Checking for fresh skills dir failed: ${err}`);
+    }
+
     const discovered = discoverSkills(agentId);
     for (const skill of discovered) {
-      this.skills.set(skill.metadata.name, skill);
+      const key = skill.metadata.contributor ? `${skill.metadata.contributor}/${skill.metadata.name}` : skill.metadata.name;
+      // Always store by contributor/name key to allow multiple contributors with same skill name.
+      this.skills.set(key, skill);
+      // For plain-name lookups, keep the first-seen (highest-precedence) skill.
+      if (!this.nameIndex.has(skill.metadata.name)) {
+        this.nameIndex.set(skill.metadata.name, key);
+      }
     }
     logger.info(`Skill registry loaded ${this.skills.size} skills`);
   }
 
   /** Get a skill by name. */
-  get(name: string): SkillDefinition | undefined {
-    return this.skills.get(name);
+  get(nameOrKey: string): SkillDefinition | undefined {
+    // If caller provided the full contributor/name key, return directly
+    if (this.skills.has(nameOrKey)) return this.skills.get(nameOrKey);
+
+    // If caller provided plain name, resolve to primary key
+    const mapped = this.nameIndex.get(nameOrKey);
+    if (mapped) return this.skills.get(mapped);
+
+    // Fallback: search for a skill whose metadata.name matches
+    for (const s of this.skills.values()) {
+      if (s.metadata.name === nameOrKey) return s;
+    }
+    return undefined;
   }
 
   /** List all skills. */
@@ -144,8 +200,10 @@ export class SkillRegistry {
       };
     }
 
+    // Resolve canonical skill key (contributor/name) and use it for verification checks
+    const canonicalSkillKey = skill.metadata.contributor ? `${skill.metadata.contributor}/${skill.metadata.name}` : skill.metadata.name;
     // Check if skill is allowed
-    const allowed = this.isSkillAllowed(skillName, agentId);
+    const allowed = this.isSkillAllowed(canonicalSkillKey, agentId);
     if (!allowed.allowed) {
       return {
         success: false,
@@ -170,13 +228,13 @@ export class SkillRegistry {
       },
     };
 
-    logger.info(`Invoking skill: ${skillName} action=${action} agent=${agentId}`);
+    logger.info(`Invoking skill: ${canonicalSkillKey} (requested as ${skillName}) action=${action} agent=${agentId}`);
     const startTime = Date.now();
 
     try {
       const result = await invokeSkillSubprocess(skill, input, options?.timeoutMs || 30000);
       logger.info(
-        `Skill ${skillName} completed: success=${result.success} duration=${Date.now() - startTime}ms`,
+        `Skill ${canonicalSkillKey} completed: success=${result.success} duration=${Date.now() - startTime}ms`,
       );
       return result;
     } catch (err) {
