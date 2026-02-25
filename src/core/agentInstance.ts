@@ -17,7 +17,7 @@ import { getMemoryStore, closeMemoryStore } from './memoryApi';
 import { MemoryStore } from './memoryStore';
 import { MemorySaveRequest, MemoryRecord } from './memoryTypes';
 import { Planner, Plan, PlanStep, LLMCallFn, PlannerContext } from './planner';
-import { Executor, StepResult, ExecutionContext } from './executor';
+import { Executor, StepResult, ExecutionContext, FailureDiagnosis } from './executor';
 import { normalizeToolOutput } from './contextBuilder';
 import { estimateTokens } from './tokenizer';
 import * as os from 'os';
@@ -109,6 +109,27 @@ export function classifySkillError(errorText: string): 'transient' | 'semantic' 
   }
   return 'transient';
 }
+
+/**
+ * Compute an exponential-backoff delay for transient-error retries.
+ *
+ * Formula: min(base × 2^attempt, cap) with ±20 % jitter.
+ * attempt=0 → ~500 ms, attempt=1 → ~1 s, attempt=2 → ~2 s, … cap=10 s.
+ * Returns 0 for non-transient callers so the sleep can always be awaited.
+ */
+function transientRetryDelayMs(attempt: number): number {
+  const base = 500;
+  const cap = 10_000;
+  const delay = Math.min(base * Math.pow(2, attempt), cap);
+  return Math.floor(delay * (0.8 + Math.random() * 0.4));
+}
+
+/**
+ * After this many consecutive per-step failures the reasoning loop discards
+ * the current plan and regenerates a fresh one from scratch, incorporating
+ * all accumulated failure learnings as additional context.
+ */
+const CONSECUTIVE_FAILURE_THRESHOLD = 3;
 
 /**
  * Attempt to resolve a requested action name against an explicit list of
@@ -771,13 +792,9 @@ export class AgentInstance {
     // compute subsequent actions dynamically after each execution. This
     // prevents the agent from blindly following an initial multi-step plan
     // even when the situation changes.
-    if (plan.steps.length > 1) {
-      this.logger.info(
-        `[AgentInstance] Trimming initial plan to first step to enable dynamic step-by-step reasoning`,
-      );
-      plan = { ...plan, steps: [plan.steps[0]] };
-    }
-    // notify UI about initial (possibly trimmed) plan
+    // Emit the full high-level plan so the UI shows the complete strategy.
+    // Individual remaining steps will be grounded and refined by the ReAct
+    // reasoning node as execution proceeds and tool results arrive.
     this.emit('plan', plan);
 
     // ── 2. Pre-execution reflection passes ────────────────────────────────────
@@ -808,6 +825,8 @@ export class AgentInstance {
     const completedStepsCache = new Map<string, string>();
 
     let stepIndex = 0;
+    /** Running count of consecutive failed steps. Resets to 0 on any skill success. */
+    let consecutiveFailures = 0;
     while (stepIndex < plan.steps.length) {
       const step = plan.steps[stepIndex];
 
@@ -937,6 +956,7 @@ export class AgentInstance {
             // Update last-tool tracking for the next executor context window.
             lastToolCall = step.description;
             lastToolResult = normalizedOutput;
+            consecutiveFailures = 0; // A confirmed skill result resets the failure streak.
 
             // Auto-persist normalized tool output for long-plan recall.
             if (contextCfg.autoPersistToolOutputs && this.memoryStore) {
@@ -1045,24 +1065,26 @@ export class AgentInstance {
                         historyEntries.join('\n');
                     }
                     const newPlan = await planner.generatePlan(augmentedQuery, plannerCtx);
-                    // Only keep the first step from the regenerated plan to
-                    // maintain a strictly sequential, one-step-at-a-time loop.
-                    const next = newPlan.steps.length > 0 ? [newPlan.steps[0]] : [];
-                    plan = { ...newPlan, steps: [...executed, ...next] };
+                    // Keep the full regenerated plan; the ReAct node will
+                    // continue to ground and refine remaining steps after each
+                    // confirmed tool result.
+                    plan = { ...newPlan, steps: [...executed, ...newPlan.steps] };
                     this.emit('plan', plan);
                   } else {
                     // ── Update plan with concrete next steps (2.6) ─────────
+                    // The ReAct reasoning node returns all next steps it believes
+                    // are needed; keep the full set so the agent maintains a
+                    // complete forward-looking plan while still grounding each
+                    // step in the most recent tool result.
                     const executedSoFar = plan.steps.slice(0, stepIndex + 1);
-                    // Only take the first next step; subsequent reasoning will
-                    // decide later steps after seeing the outcome.
-                    const nextStep = stepReasoning.nextSteps.slice(0, 1);
+                    const nextSteps = stepReasoning.nextSteps;
                     plan = {
                       ...plan,
-                      steps: [...executedSoFar, ...nextStep],
+                      steps: [...executedSoFar, ...nextSteps],
                     };
                     this.logger.info(
                       `[AgentInstance] ReAct plan updated after step ${stepIndex + 1}: ` +
-                        `${remainingAfterThis.length} → ${nextStep.length} remaining. ` +
+                        `${remainingAfterThis.length} → ${nextSteps.length} remaining step(s). ` +
                         `Reasoning: ${stepReasoning.reasoning}`,
                     );
                     this.emit('plan', plan);
@@ -1097,98 +1119,239 @@ export class AgentInstance {
         }
       }
 
-      // ── Post-step verification (error handling only) ──────────────────────
-      // In the ReAct loop, verification is reserved for FAILED steps only.
-      // Successful steps are handled by the inter-step reasoning node above
-      // (reasonOnStepResult). Running verifyStep on a success would add a
-      // redundant plan-revision call on an already-correct state.
-      if (!stepResult.success && !limitReached(0, maxRetries)) {
-        let retryCount = 0;
-        let planRevised = false;
+      // ── Post-step failure handling ────────────────────────────────────────
+      //
+      // Industry-standard Reason+Act failure recovery:
+      //   1. Diagnose   — LLM root-cause analysis before any retry decision.
+      //   2. Classify   — transient (retry with backoff) vs semantic (revise plan).
+      //   3. Consecutive-failure guard — regenerate the entire plan if N steps
+      //      fail in a row, supplying accumulated failure context to the planner.
+      //   4. Retry loop — for transient errors, back off and re-attempt with the
+      //      diagnosed fix injected into execution context.
+      //   5. verifyStep  — regardless of retry outcome, ask the LLM whether the
+      //      remaining plan is still structurally valid.
+      if (!stepResult.success) {
+        consecutiveFailures++;
 
-        while (true) {
-          throwIfAborted();
-          const verification = await executor.verifyStep(stepResult, plan, execCtx, retryCount + 1, stepIndex);
-
-          // Optionally save a memory suggested by verification.
-          if (verification.saveMemory && this.memoryStore) {
-            await this.saveMemory({
-              content: verification.saveMemory.content,
-              tags: verification.saveMemory.tags,
-              importance: 0.7,
-            }).catch((e) => this.logger.warn(`Verification memory save failed: ${e}`));
-          }
-
-          if (verification.needsPlanRevision) {
-            // Replace remaining steps with the revised plan.  Trim to a single
-            // step to stay in the sequential mode.
-            if (verification.revisedPlan) {
-              const executedSteps = plan.steps.slice(0, stepIndex + 1);
-              const next = verification.revisedPlan.steps.slice(0, 1);
-              plan = {
-                ...verification.revisedPlan,
-                steps: [...executedSteps, ...next],
-              };
-              this.logger.info(
-                `[AgentInstance] Plan revised after step ${stepIndex + 1}: ` +
-                  `total steps now ${plan.steps.length}`,
-              );
-              // emit updated plan so UI can refresh
-              this.emit('plan', plan);
-            }
-            planRevised = true;
-            break;
-          }
-
-          // Override: never retry semantic (deterministic) errors regardless of
-          // what the verification LLM decided.  Semantic errors (wrong action,
-          // missing params, validation failures) are structural and retrying the
-          // identical call will produce the identical failure.
-          if (
-            verification.shouldRetry &&
-            stepResult.error &&
-            classifySkillError(stepResult.error) === 'semantic'
-          ) {
-            this.logger.info(
-              `[AgentInstance] Overriding retry for semantic error: "${step.description}"`,
-            );
-            break;
-          }
-
-          if (!verification.shouldRetry) break;
-
-          // Have we already retried the maximum number of times?
-          if (limitReached(retryCount, maxRetries)) {
-            this.logger.warn(
-              `[AgentInstance] Max verification retries (${String(maxRetries)}) reached ` +
-                `for step "${step.description}" — continuing`,
-            );
-            break;
-          }
-
-          // Perform a retry of the step.
-          retryCount++;
-          this.logger.info(
-            `[AgentInstance] Retrying step "${step.description}" ` +
-              `(attempt ${retryCount + 1}) for agent=${this.id}`,
+        // ── Consecutive-failure guard ─────────────────────────────────────
+        // When too many steps fail in a row the current plan is likely wrong.
+        // Regenerate from scratch, supplying all prior failures as context.
+        if (consecutiveFailures >= CONSECUTIVE_FAILURE_THRESHOLD) {
+          this.logger.warn(
+            `[AgentInstance] ${consecutiveFailures} consecutive failures — ` +
+              `regenerating plan from scratch for agent=${this.id}`,
           );
-          throwIfAborted();
-          stepResult = await executor.executeStep(step, execCtx);
-
-          if (stepResult.rawOutput) {
-            const resolved = await this.resolveSkillInvocations(stepResult.rawOutput, routingCtx, signal, step.description);
-            if (resolved !== stepResult.rawOutput) {
-              stepResult = { ...stepResult, output: resolved, rawOutput: resolved };
-            }
+          const failureContext = executionHistory
+            .filter((r) => !r.success)
+            .map((r, i) => `${i + 1}. "${r.stepDescription}": ${r.error ?? '(unknown error)'}`)
+            .join('\n');
+          const recoveryQuery =
+            `${userMessage}\n\nPrevious execution attempts failed:\n${failureContext}\n` +
+            `Please devise an alternative approach that avoids the above failures.`;
+          try {
+            throwIfAborted();
+            const recoveryPlan = await planner.generatePlan(recoveryQuery, plannerCtx);
+            const alreadyExecuted = plan.steps.slice(0, stepIndex);
+            plan = { ...recoveryPlan, steps: [...alreadyExecuted, ...recoveryPlan.steps] };
+            consecutiveFailures = 0;
+            this.emit('plan', plan);
+            // Restart execution from the newly generated first recovery step
+            // (do not advance stepIndex — the new plan replaces from this slot).
+            executionHistory.push(stepResult);
+            stepIndex++;
+            continue;
+          } catch (regErr) {
+            if (signal?.aborted || (regErr instanceof Error && /aborted/i.test(regErr.message)))
+              throw regErr;
+            this.logger.warn(`[AgentInstance] Recovery plan generation failed: ${regErr}`);
+            // fall through to normal retry/verification below
           }
         }
 
-        if (planRevised) {
-          // Restart from the next step in the revised plan.
-          completedStepsCache.set(step.description.trim().toLowerCase(), stepResult.output ?? '');
-          executionHistory.push(stepResult);
-          stepIndex++;
-          continue;
+        if (!limitReached(0, maxRetries)) {
+          // ── Step 1: Diagnose the failure ────────────────────────────────
+          throwIfAborted();
+          let diagnosis: FailureDiagnosis | null = await executor
+            .diagnoseFailure(stepResult, plan, execCtx)
+            .catch((diagErr) => {
+              if (signal?.aborted || (diagErr instanceof Error && /aborted/i.test(diagErr.message)))
+                throw diagErr;
+              this.logger.warn(
+                `[AgentInstance] Failure diagnosis threw unexpectedly: ${diagErr}`,
+              );
+              return null;
+            });
+
+          // Fallback to static classifier when diagnosis unavailable.
+          if (!diagnosis) {
+            const staticClass = classifySkillError(stepResult.error ?? '');
+            diagnosis = {
+              errorCategory: staticClass === 'semantic' ? 'semantic' : 'transient',
+              rootCause: stepResult.error ?? '',
+              canRetry: staticClass !== 'semantic',
+              suggestedFix: staticClass === 'semantic'
+                ? 'Revise the plan step with correct action/params.'
+                : 'Retry the step.',
+              needsPlanRevision: staticClass === 'semantic',
+            };
+          }
+
+          this.logger.info(
+            `[AgentInstance] Failure diagnosis for "${step.description}": ` +
+              `category=${diagnosis.errorCategory}, canRetry=${diagnosis.canRetry}, ` +
+              `rootCause="${diagnosis.rootCause}"`,
+          );
+
+          let retryCount = 0;
+          let planRevised = false;
+
+          // ── Step 2: Semantic errors → skip straight to plan revision ────
+          // Semantic errors (wrong action, bad params, etc.) are deterministic.
+          // Retrying the identical call will produce the identical failure.
+          // Ask the verifier to give us a working revised plan immediately.
+          if (!diagnosis.canRetry || diagnosis.errorCategory === 'semantic') {
+            this.logger.info(
+              `[AgentInstance] Semantic failure — requesting plan revision without retry ` +
+                `for step "${step.description}"`,
+            );
+            throwIfAborted();
+            const verification = await executor.verifyStep(
+              stepResult,
+              plan,
+              execCtx,
+              1,
+              stepIndex,
+            );
+            if (verification.saveMemory && this.memoryStore) {
+              await this.saveMemory({
+                content: verification.saveMemory.content,
+                tags: verification.saveMemory.tags,
+                importance: 0.7,
+              }).catch((e) => this.logger.warn(`Verification memory save failed: ${e}`));
+            }
+            if (verification.needsPlanRevision && verification.revisedPlan) {
+              const executedSteps = plan.steps.slice(0, stepIndex + 1);
+              plan = {
+                ...verification.revisedPlan,
+                steps: [...executedSteps, ...verification.revisedPlan.steps],
+              };
+              this.logger.info(
+                `[AgentInstance] Plan revised (semantic error) after step ${stepIndex + 1}: ` +
+                  `total steps now ${plan.steps.length}`,
+              );
+              this.emit('plan', plan);
+              planRevised = true;
+            }
+          } else {
+            // ── Step 3: Transient errors → retry with backoff + context ──
+            while (true) {
+              throwIfAborted();
+
+              // Backoff before verifying or retrying to let transient
+              // conditions (rate limits, flaky network) resolve.
+              if (retryCount > 0 || diagnosis.errorCategory === 'transient') {
+                const delayMs = transientRetryDelayMs(retryCount);
+                this.logger.info(
+                  `[AgentInstance] Transient error — backing off ${delayMs} ms before ` +
+                    `retry attempt ${retryCount + 1} of step "${step.description}"`,
+                );
+                await new Promise<void>((res) => setTimeout(res, delayMs));
+              }
+
+              // Inject diagnosis context so the executor LLM knows what went
+              // wrong and can apply the suggested fix on the next attempt.
+              const failureContextMsg = {
+                role: 'system' as const,
+                content:
+                  `Previous attempt of this step failed.\n` +
+                  `Root cause: ${diagnosis.rootCause}\n` +
+                  `Suggested fix: ${diagnosis.suggestedFix}\n` +
+                  `Do NOT repeat the same mistake. Apply the fix above.`,
+              };
+              const enrichedExecCtx: ExecutionContext = {
+                ...execCtx,
+                conversationMessages: [
+                  ...execCtx.conversationMessages,
+                  failureContextMsg,
+                ],
+              };
+
+              throwIfAborted();
+              const verification = await executor.verifyStep(
+                stepResult,
+                plan,
+                enrichedExecCtx,
+                retryCount + 1,
+                stepIndex,
+              );
+
+              if (verification.saveMemory && this.memoryStore) {
+                await this.saveMemory({
+                  content: verification.saveMemory.content,
+                  tags: verification.saveMemory.tags,
+                  importance: 0.7,
+                }).catch((e) => this.logger.warn(`Verification memory save failed: ${e}`));
+              }
+
+              if (verification.needsPlanRevision) {
+                if (verification.revisedPlan) {
+                  const executedSteps = plan.steps.slice(0, stepIndex + 1);
+                  plan = {
+                    ...verification.revisedPlan,
+                    steps: [...executedSteps, ...verification.revisedPlan.steps],
+                  };
+                  this.logger.info(
+                    `[AgentInstance] Plan revised after step ${stepIndex + 1}: ` +
+                      `total steps now ${plan.steps.length}`,
+                  );
+                  this.emit('plan', plan);
+                }
+                planRevised = true;
+                break;
+              }
+
+              if (!verification.shouldRetry) break;
+
+              if (limitReached(retryCount, maxRetries)) {
+                this.logger.warn(
+                  `[AgentInstance] Max retries (${String(maxRetries)}) reached ` +
+                    `for step "${step.description}" — continuing`,
+                );
+                break;
+              }
+
+              retryCount++;
+              this.logger.info(
+                `[AgentInstance] Retrying step "${step.description}" ` +
+                  `(attempt ${retryCount + 1}) for agent=${this.id}`,
+              );
+              throwIfAborted();
+              stepResult = await executor.executeStep(step, enrichedExecCtx);
+              if (stepResult.rawOutput) {
+                const resolved = await this.resolveSkillInvocations(
+                  stepResult.rawOutput,
+                  routingCtx,
+                  signal,
+                  step.description,
+                );
+                if (resolved !== stepResult.rawOutput) {
+                  stepResult = { ...stepResult, output: resolved, rawOutput: resolved };
+                }
+              }
+              // If the retry succeeded, break out so the step advances normally.
+              if (stepResult.success) {
+                consecutiveFailures = 0;
+                break;
+              }
+            }
+          }
+
+          if (planRevised) {
+            completedStepsCache.set(step.description.trim().toLowerCase(), stepResult.output ?? '');
+            executionHistory.push(stepResult);
+            stepIndex++;
+            continue;
+          }
         }
       }
 

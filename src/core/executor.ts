@@ -84,6 +84,33 @@ export interface StepReasoningResult {
   nextSteps: import('./planner').PlanStep[];
 }
 
+/**
+ * Result of a root-cause failure diagnosis.
+ *
+ * Produced by `Executor.diagnoseFailure()` and consumed by the retry loop
+ * in `agentInstance` to select the right recovery strategy before attempting
+ * a retry or triggering a plan revision.
+ */
+export interface FailureDiagnosis {
+  /**
+   * Broad error category:
+   *  - `transient`         → rate-limit, network timeout, intermittent API error — retry after backoff
+   *  - `semantic`          → wrong action name / missing params — requires plan revision, not retry
+   *  - `permission`        → access denied, auth failure — surface to user
+   *  - `resource_missing`  → file/endpoint absent — a prerequisite step likely failed
+   *  - `unknown`           → unclassified
+   */
+  errorCategory: 'transient' | 'semantic' | 'permission' | 'resource_missing' | 'unknown';
+  /** One-sentence root cause description. */
+  rootCause: string;
+  /** Whether a retry (with a corrected approach) has a meaningful chance of success. */
+  canRetry: boolean;
+  /** Concrete suggestion for how the retry should differ from the failed attempt. */
+  suggestedFix: string;
+  /** True when the remaining plan steps are structurally incompatible with this error. */
+  needsPlanRevision: boolean;
+}
+
 /** Final reflection result returned before the agent sends its response. */
 export interface FinalReflectionResult {
   satisfied: boolean;
@@ -333,6 +360,47 @@ NEXT STEPS — return nextSteps=[] only when intentSatisfied=true.
 - Return the minimum set of steps — do not over-specify.
 reasoning: one sentence explaining the assessment.
 accomplishedSummary: one sentence listing only what confirmed skill calls achieved.`;
+
+/**
+ * Prompt for the failure-diagnosis sub-call.
+ *
+ * Called whenever a plan step fails before the retry/verification loop runs.
+ * Its sole job is to classify the error, identify the root cause, and produce
+ * a concrete corrective suggestion so the retry can succeed rather than
+ * repeating the same mistake.
+ */
+const DIAGNOSE_FAILURE_PROMPT = `You are a failure-diagnosis assistant inside an AI agent loop. \
+A plan step just failed. Perform root-cause analysis and recommend a precise recovery strategy. \
+Respond with ONLY a JSON object — no surrounding text:
+{
+  "errorCategory": "transient" | "semantic" | "permission" | "resource_missing" | "unknown",
+  "rootCause": string,
+  "canRetry": boolean,
+  "suggestedFix": string,
+  "needsPlanRevision": boolean
+}
+Error categories:
+- transient: rate limit, network timeout, temporary API failure — set canRetry=true.
+- semantic: wrong action name, missing/invalid params, unsupported operation — \
+  set canRetry=false, needsPlanRevision=true.
+- permission: access denied, forbidden, auth failure — set canRetry=false.
+- resource_missing: file not found, endpoint absent, dependency missing — \
+  assess whether a prior step should have created the resource.
+- unknown: unclassified — canRetry=true for minor errors, false for severe ones.
+Classification rules (apply in order, first match wins):
+- "unknown action" | "not a valid action" | "Supported:" | "missing required param" \
+  | "params validation failed" | "rejected" → semantic
+- "timeout" | "ECONNRESET" | "rate limit" | "429" | "503" → transient
+- "ENOENT" | "not found" | "no such file" | "does not exist" → resource_missing
+- "permission denied" | "EACCES" | "forbidden" | "403" | "401" → permission
+Rules:
+- suggestedFix: a CONCRETE, actionable sentence — not "try again".
+  For semantic: specify the correct action name or the missing parameter.
+  For transient: state the backoff delay (e.g. "Retry after 1 s back-off").
+  For resource_missing: identify which earlier step should have created the resource.
+- rootCause: one sentence identifying the exact cause without restating the error.
+- needsPlanRevision=true ONLY when the current remaining steps are structurally \
+  incompatible with recovery from this error.`;
 
 /**
  * Default maximum phantom-retry attempts per step when dynamic skill
@@ -1004,6 +1072,104 @@ export class Executor {
       reasoning: parsed.reasoning ?? '',
       accomplishedSummary: parsed.accomplishedSummary ?? '',
       nextSteps: newPlanSteps,
+    };
+  }
+
+  /**
+   * Diagnose the root cause of a failed plan step.
+   *
+   * Runs a focused LLM sub-call that:
+   *  1. Classifies the error (transient / semantic / permission / resource_missing).
+   *  2. Identifies the concrete root cause.
+   *  3. Suggests an actionable fix for the retry.
+   *  4. Declares whether a plan revision is required.
+   *
+   * This is the "Reason why it failed" node in the Reason+Act loop and is
+   * always called BEFORE `verifyStep` so the retry loop can make an informed
+   * decision rather than blindly re-attempting the same call.
+   *
+   * Falls back to static heuristics when the LLM call is unavailable.
+   */
+  async diagnoseFailure(
+    failedStep: StepResult,
+    plan: Plan,
+    context: ExecutionContext,
+  ): Promise<FailureDiagnosis> {
+    this.logger.info(
+      `[Executor] Diagnosing failure for step "${failedStep.stepDescription}" ` +
+        `— agent=${context.agentId}`,
+    );
+
+    const msgs: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+      { role: 'system', content: DIAGNOSE_FAILURE_PROMPT },
+      {
+        role: 'user',
+        content: [
+          `Original task: ${plan.originalQuery}`,
+          `Failed step: ${failedStep.stepDescription}`,
+          `Error: ${failedStep.error ?? '(no error message)'}`,
+          failedStep.output
+            ? `Partial output: ${failedStep.output.slice(0, 400)}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      },
+    ];
+
+    try {
+      const result = await this.llmCall({ messages: msgs });
+      const parsed = tryParseJSON<FailureDiagnosis>(result.content);
+      if (parsed && parsed.errorCategory) {
+        this.logger.info(
+          `[Executor] Failure diagnosis: category=${parsed.errorCategory}, ` +
+            `canRetry=${parsed.canRetry}, needsPlanRevision=${parsed.needsPlanRevision}, ` +
+            `rootCause="${parsed.rootCause}"`,
+        );
+        return {
+          errorCategory: parsed.errorCategory,
+          rootCause: parsed.rootCause ?? '',
+          canRetry: parsed.canRetry ?? false,
+          suggestedFix: parsed.suggestedFix ?? '',
+          needsPlanRevision: parsed.needsPlanRevision ?? false,
+        };
+      }
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      this.logger.warn(`[Executor] Failure diagnosis LLM call failed (non-fatal): ${err}`);
+    }
+
+    // Static fallback: use heuristic patterns from classifySkillError.
+    const errText = failedStep.error ?? '';
+    const isSemanticByHeuristic =
+      /unknown action|unsupported.{0,20}action|action.{0,30}not (?:found|supported|available)|missing required param|params? validation failed|rejected|not a valid action|Supported:|does not (?:support|implement|expose)|no invocation marker was emitted|described the action in prose|require a skill invocation but none was made|appears to require a skill invocation/i.test(
+        errText,
+      );
+    const isTransientByHeuristic =
+      /timeout|ECONNRESET|rate.?limit|429|503|ENOTFOUND/i.test(errText);
+    const isMissingByHeuristic =
+      /ENOENT|no such file|not found|does not exist/i.test(errText) && !isSemanticByHeuristic;
+
+    const errorCategory: FailureDiagnosis['errorCategory'] = isSemanticByHeuristic
+      ? 'semantic'
+      : isTransientByHeuristic
+        ? 'transient'
+        : isMissingByHeuristic
+          ? 'resource_missing'
+          : 'unknown';
+
+    return {
+      errorCategory,
+      rootCause: `Heuristic classification from error text: "${errText.slice(0, 120)}"`,
+      canRetry: !isSemanticByHeuristic,
+      suggestedFix: isSemanticByHeuristic
+        ? 'Revise the plan step to use a supported action with correct parameters.'
+        : isTransientByHeuristic
+          ? 'Retry with exponential back-off after a short delay.'
+          : isMissingByHeuristic
+            ? 'Verify that the prerequisite resource was created by an earlier step.'
+            : 'Retry; if it fails again, revise the plan.',
+      needsPlanRevision: isSemanticByHeuristic,
     };
   }
 
