@@ -8,6 +8,9 @@
 import { loadGlobalConfig, AgentConfig, FallbackEntry } from './config';
 import { getProviderRegistry, LLMCallParams, LLMCallResult } from '../providers/providerRegistry';
 import { getSystemLogger } from './logging';
+import { preferHighContextModels } from './tokenizer';
+
+const logger = getSystemLogger();
 
 export interface RoutingContext {
   /** Agent config (optional — used for agent-level model override) */
@@ -20,7 +23,7 @@ export interface RoutingContext {
  * Resolve the effective provider + model for a given context.
  * Priority: skill → agent → global.
  */
-function resolveProviderAndModel(ctx: RoutingContext): { provider?: string; model: string } {
+export function resolveProviderAndModel(ctx: RoutingContext): { provider?: string; model: string } {
   const globalConfig = loadGlobalConfig();
 
   // Skill-level override
@@ -30,13 +33,37 @@ function resolveProviderAndModel(ctx: RoutingContext): { provider?: string; mode
 
   // Agent-level override
   if (ctx.agentConfig?.llm?.model) {
-    return {
-      provider: ctx.agentConfig.llm.provider,
-      model: ctx.agentConfig.llm.model,
-    };
+    const mdl = ctx.agentConfig.llm.model;
+    const prov = ctx.agentConfig.llm.provider;
+    if (prov) {
+      const registry = getProviderRegistry();
+      const providerObj = registry.get(prov);
+      if (providerObj && !providerObj.supportsModel(mdl)) {
+        logger.warn(
+          `Agent override model "${mdl}" does not appear to be supported by provider "${prov}"; ` +
+            `routing will still send the call to that provider`,
+        );
+      }
+      // always return the explicit provider when one is given
+      return { provider: prov, model: mdl };
+    }
+    // provider not specified, just return model and let routing resolve by prefix
+    return { model: mdl };
   }
 
   // Global default
+  if (globalConfig.defaultModel) {
+    const prov = globalConfig.defaultProvider;
+    const registry = getProviderRegistry();
+    const providerObj = registry.get(prov);
+    if (providerObj && !providerObj.supportsModel(globalConfig.defaultModel)) {
+      logger.warn(
+        `Global default model "${globalConfig.defaultModel}" is not recognised ` +
+          `by provider "${prov}"; call will still go to that provider`,
+      );
+    }
+    return { provider: prov, model: globalConfig.defaultModel };
+  }
   return {
     provider: globalConfig.defaultProvider,
     model: globalConfig.defaultModel,
@@ -53,9 +80,10 @@ function buildFallbackChain(
   const globalConfig = loadGlobalConfig();
   const chain: FallbackEntry[] = [];
 
-  // Primary entry
+  // Primary entry - if no provider was resolved, fall back to the global default
+  const effectiveProvider = primaryProvider || globalConfig.defaultProvider || '';
   chain.push({
-    provider: primaryProvider || '',
+    provider: effectiveProvider,
     model: primaryModel,
   });
 
@@ -78,17 +106,63 @@ function buildFallbackChain(
 export async function routeLLMCall(
   params: Omit<LLMCallParams, 'model'>,
   ctx: RoutingContext = {},
+  signal?: AbortSignal,
 ): Promise<LLMCallResult> {
   const logger = getSystemLogger();
   const registry = getProviderRegistry();
-  const { provider: primaryProviderName, model: primaryModel } = resolveProviderAndModel(ctx);
+  let { provider: primaryProviderName, model: primaryModel } = resolveProviderAndModel(ctx);
+
+  // If the chosen provider doesn't have an explicit model (i.e. user picked
+  // "use provider default" in the UI), attempt to query the provider for its
+  // advertised models and use the first one.  This allows a sensible model to
+  // be picked instead of immediately failing with "missing model".
+  if (primaryProviderName && !primaryModel) {
+    try {
+      const available = await registry.getModelsForProvider(primaryProviderName);
+      if (available && available.length > 0) {
+        const first = available[0];
+        primaryModel = (first.id || first.name) as string;
+        logger.info(
+          `[LLMRouter] no model specified; defaulting to first model ` +
+            `"${primaryModel}" for provider "${primaryProviderName}"`,
+        );
+      }
+    } catch (err) {
+      logger.warn(`Failed to fetch models for provider ${primaryProviderName}: ${err}`);
+    }
+  }
+
   const chain = buildFallbackChain(primaryProviderName, primaryModel);
+
+  // Gap 12 — Adaptive Context Strategy: when the current message payload is
+  // approaching the primary model's context window limit (75 % by default),
+  // re-order the fallback chain so that models with LARGER context windows are
+  // tried first.  This allows seamless promotion to a higher-context model
+  // (e.g., gpt-4-turbo → o1) rather than waiting for a provider failure.
+  const prioritisedChain = preferHighContextModels(
+    chain,
+    params.messages as Array<{ role: string; content: string }>,
+  );
+  if (prioritisedChain[0]?.model !== chain[0]?.model) {
+    logger.info(
+      `[LLMRouter] Context pressure detected — promoting to higher-context model ` +
+        `"${prioritisedChain[0]?.model}" (was "${chain[0]?.model}")`,
+    );
+  }
 
   let lastError: Error | null = null;
 
-  logger.debug(`LLM routing chain: ${JSON.stringify(chain)}`);
+  logger.debug(`LLM routing chain: ${JSON.stringify(prioritisedChain)}`);
+  // log the incoming request messages when at debug level
+  if (logger.isLevelEnabled && typeof logger.isLevelEnabled === 'function' ? logger.isLevelEnabled('debug') : logger.level === 'debug') {
+    try {
+      logger.debug(`LLM request messages: ${JSON.stringify(params.messages)}`);
+    } catch {
+      logger.debug('LLM request messages: <unserializable>');
+    }
+  }
 
-  for (const entry of chain) {
+  for (const entry of prioritisedChain) {
     try {
       // Find the provider: by explicit name, or by model support
       let provider = entry.provider ? registry.get(entry.provider) : undefined;
@@ -104,8 +178,15 @@ export async function routeLLMCall(
 
       logger.info(`Routing LLM call to ${provider.name}/${entry.model}`);
       try {
-        const result = await provider.call({ ...params, model: entry.model });
+        const result = await provider.call({ ...params, model: entry.model }, { signal });
         logger.debug(`Provider ${provider.name}/${entry.model} returned successfully`);
+        if (logger.isLevelEnabled && typeof logger.isLevelEnabled === 'function' ? logger.isLevelEnabled('debug') : logger.level === 'debug') {
+          try {
+            logger.debug(`LLM response: ${result.content}`);
+          } catch {
+            logger.debug('LLM response: <unserializable>');
+          }
+        }
         return result;
       } catch (provErr) {
         const pe = provErr instanceof Error ? provErr : new Error(String(provErr));

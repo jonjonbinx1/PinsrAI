@@ -7,7 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import matter from 'gray-matter';
 import { localSkillsDir, userSkillsDir, agentSkillsDir } from '../core/pinsrPaths';
-import { SkillMetadata, SkillDefinition } from './skillTypes';
+import { SkillMetadata, SkillDefinition, SkillActionDef } from './skillTypes';
 import { parseUiSchema, SkillUiSchema } from './skillUiSchema';
 import { getSystemLogger } from '../core/logging';
 
@@ -46,6 +46,8 @@ export function parseSkillMd(skillMdPath: string, folderPath: string): SkillDefi
     permissions: Array.isArray(data.permissions) ? data.permissions : [],
     llmModel: data.llm_model,
     tags: Array.isArray(data.tags) ? data.tags : [],
+    usage: typeof data.usage === 'string' ? data.usage.trim() : undefined,
+    actions: parseActions(data.actions),
   };
 
   // Validate required fields
@@ -171,4 +173,35 @@ function emptyMetadata(name: string): SkillMetadata {
     permissions: [],
     tags: [],
   };
+}
+
+/**
+ * Parse the `actions` array from raw YAML frontmatter data into typed SkillActionDef[].
+ * Skips entries that are missing a `name` field. Lenient — never throws.
+ */
+function parseActions(raw: unknown): SkillActionDef[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const actions: SkillActionDef[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const e = entry as Record<string, unknown>;
+    const name = typeof e.name === 'string' ? e.name.trim() : '';
+    const purpose = typeof e.purpose === 'string' ? e.purpose.trim() : '';
+    if (!name) continue;
+    const action: SkillActionDef = { name, purpose };
+    if (e.paramsSchema && typeof e.paramsSchema === 'object') {
+      action.paramsSchema = e.paramsSchema as Record<string, unknown>;
+    }
+    if (e.resultSchema && typeof e.resultSchema === 'object') {
+      action.resultSchema = e.resultSchema as Record<string, unknown>;
+    }
+    if (typeof e.examples === 'string' && e.examples.trim()) {
+      action.examples = e.examples.trim();
+    }
+    if (e.constraints && typeof e.constraints === 'object') {
+      action.constraints = e.constraints as Record<string, unknown>;
+    }
+    actions.push(action);
+  }
+  return actions.length > 0 ? actions : undefined;
 }

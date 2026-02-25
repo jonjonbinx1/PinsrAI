@@ -62,7 +62,14 @@ export interface PlannerContext {
    * Runtime-reported available skills. The planner injects these verbatim so
    * it cannot hallucinate skill names.
    */
-  availableSkills?: Array<{ name: string; description: string; requiresCode: boolean }>;
+  availableSkills?: Array<{
+    name: string;
+    description: string;
+    requiresCode: boolean;
+    prompt?: string;
+    usage?: string;
+    actions?: Array<{ name: string; purpose: string; examples?: string }>;
+  }>;
   /**
    * How many times to retry plan generation with a fresh context before giving
    * up.  Defaults to 2.
@@ -73,21 +80,47 @@ export interface PlannerContext {
 // ─── Prompts ──────────────────────────────────────────────────────────────────
 
 const PLAN_SYSTEM_PROMPT = `You are a planning assistant. When given a user request, produce a \
-clear, ordered, numbered list of steps needed to fulfil it. Each step must be on its own line \
-in the format:
-  <N>. <description> [SKILL:<skillName>]
-Where the optional SKILL marker indicates a runtime skill that MUST be used to perform that step.
-If no skill is required, omit the marker. Output ONLY the numbered list — no other text.
-Do NOT execute any tools or perform any action.`;
+clear, ordered, numbered list of concrete steps needed to fulfil it. \
+Output ONLY the numbered list — no other text. Do NOT execute any tools or perform any action.
+Format: each step on its own line as "<N>. <description>".
+Step discipline — apply ALL of the following rules:
+- Every step must describe a single, concrete, externally-observable action that produces a \
+  verifiable result (e.g. creates a file, fetches data, runs code, calls a service). \
+  Do NOT include pure reasoning or decision steps ("Identify", "Determine", "Decide", "Choose", \
+  "Figure out") as standalone entries — fold the necessary context directly into the \
+  adjacent action step so it is self-contained.
+- NEVER use conditional language in any step. No "If X, do Y", "If found …", \
+  "If not found …", "else …", "otherwise …", or any branching logic whatsoever. \
+  Plans must be deterministic: list only the steps that WILL execute. \
+  When the task requires discovering information first (e.g. listing a folder before \
+  reading a file), put the discovery step first and leave all later steps abstract but \
+  unconditional. The verifier will rewrite the remaining steps with concrete paths \
+  once the discovery result is known — the planner must not pre-bake branches.
+- Produce the MINIMUM number of steps that satisfy the request. Combine sequential \
+  operations into one step where possible.
+- Every step description must include the specific file path, target value, or content \
+  so the executor needs no further inference. Vague references like "your Documents folder" \
+  must be resolved to absolute paths using context from the conversation or memory.
+- Do NOT include [SKILL:...] markers. Skill selection is handled automatically at execution \
+  time — the planner must not encode tool knowledge into plan steps.
+Important: if the context includes lines prefixed with "[Step \"...\" output]:" or "[Tool result for \"...\"]:" those steps have already completed — do NOT include them again. Start the plan from the next unfinished action.`;
 
 const REFLECT_SYSTEM_PROMPT = `You are a critical plan reviewer. Given a numbered execution plan, \
 evaluate it for:
-  - Missing or out-of-order steps
-  - Incorrect or unavailable tool/skill usage
-  - Invalid file paths or environment assumptions
-  - Safety or permission concerns
-  - Opportunities to simplify or merge steps
-  - Whether memory recall would benefit the task
+  - Missing or out-of-order steps.
+  - Duplicate steps: remove any step whose description matches a prior "[Step output]" or \
+    "[Tool result]" memory line — the work is already done.
+  - Informational-only steps: remove any step that is purely reasoning with no external \
+    side-effect (steps beginning with "Identify", "Determine", "Decide", "Choose", "Figure out", \
+    or similar). Merge its context into the next action step so that step becomes fully \
+    self-contained. A "Identify X" + "Create file using X" pair must collapse to a single \
+    step "Create file at <resolved X>".
+  - Concreteness: every step must include the specific file path, target value, or content — \
+    resolve vague references like "your Documents folder" to absolute paths using conversation \
+    context or memory.
+  - Minimum steps: combine sequential operations into one step wherever possible.
+  - Safety or permission concerns.
+  - Do NOT add or require [SKILL:...] markers — skill selection is handled at execution time.
 
 Output the FULL revised plan as a numbered list using exactly the same format as the input.
 After the numbered list append a single line starting with "NOTES:" that briefly describes \
@@ -95,6 +128,19 @@ what you changed, or "NOTES: No changes." if the plan is already optimal.
 Output ONLY the numbered list followed by the NOTES line — no other text.`;
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+/**
+ * Returns true if an error originates from an AbortController signal being
+ * fired.  Handles both the native DOMException shape and the plain Error
+ * thrown by our manual `throwIfAborted` guard.
+ */
+function isAbortError(err: unknown): boolean {
+  if (err instanceof Error) {
+    if ((err as { name?: string }).name === 'AbortError') return true;
+    if (/aborted/i.test(err.message)) return true;
+  }
+  return false;
+}
 
 /**
  * Parse a numbered-list plan text into PlanStep objects.
@@ -130,10 +176,12 @@ export function parsePlanText(text: string): { steps: PlanStep[]; notes?: string
       let desc = match[1].trim();
       let skillHint: string | undefined;
 
-      // Extract trailing [SKILL:name] if present
-      const skillMatch = desc.match(/\s*\[SKILL:\s*([^\]]+)\]\s*$/i);
+      // Extract trailing [SKILL:name] if present, optionally followed by a JSON
+      // invocation object (e.g. {"action":...}).  We only care about the name.
+      const skillMatch = desc.match(/\s*\[SKILL:\s*([^\]\{]+)\]\s*(\{[\s\S]*\})?\s*$/i);
       if (skillMatch) {
         skillHint = skillMatch[1].trim();
+        // Remove the entire marker (including any trailing JSON) from description.
         desc = desc.slice(0, skillMatch.index).trim();
       }
 
@@ -149,9 +197,17 @@ export function parsePlanText(text: string): { steps: PlanStep[]; notes?: string
 
 /**
  * Serialise a Plan back to a numbered list string for use in LLM messages.
+ *
+ * Skill hints are preserved as trailing [SKILL:<name>] markers so that
+ * reflection passes do not silently drop skill assignments from plan steps.
  */
 export function serialisePlan(plan: Plan): string {
-  return plan.steps.map((s, i) => `${i + 1}. ${s.description}`).join('\n');
+  return plan.steps
+    .map((s, i) => {
+      const hint = s.skillHint ? ` [SKILL:${s.skillHint}]` : '';
+      return `${i + 1}. ${s.description}${hint}`;
+    })
+    .join('\n');
 }
 
 // ─── Planner ─────────────────────────────────────────────────────────────────
@@ -226,6 +282,9 @@ export class Planner {
 
         return plan;
       } catch (err) {
+        // Abort errors must not be retried — propagate immediately so the
+        // calling reasoning loop terminates without any further LLM calls.
+        if (isAbortError(err)) throw err;
         lastError = err;
         this.logger.warn(
           `[Planner] Plan generation attempt ${attempt + 1} failed: ${err}`,

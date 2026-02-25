@@ -6,6 +6,7 @@ import React, { useState, useEffect } from 'react';
 
 interface Props {
   selectedAgentId: string | null;
+  onOpenAgentSettings?: () => void;
 }
 
 const styles = {
@@ -81,7 +82,7 @@ const styles = {
   } as React.CSSProperties,
 };
 
-export function SettingsPanel({ selectedAgentId }: Props): React.JSX.Element {
+export function SettingsPanel({ selectedAgentId, onOpenAgentSettings }: Props): React.JSX.Element {
   const [globalConfig, setGlobalConfig] = useState<any>(null);
   const [agentConfig, setAgentConfig] = useState<any>(null);
   const [providers, setProviders] = useState<string[]>([]);
@@ -95,9 +96,70 @@ export function SettingsPanel({ selectedAgentId }: Props): React.JSX.Element {
   const [secretShow, setSecretShow] = useState<boolean>(false);
   const [secretsStatus, setSecretsStatus] = useState<string>('');
 
+  // helper used in several places to pull a provider's advertised models into
+  // state.  clears loading flag when finished.
+  const loadModelsForProvider = async (providerName: string) => {
+    try {
+      setModelsLoading((s) => ({ ...s, [providerName]: true }));
+      const models = await (window as any).pinsrAI.providers.getModelsForProvider(providerName);
+      setProviderModels((s) => ({ ...s, [providerName]: models || [] }));
+    } catch (err) {
+      console.error('Failed to load models for provider', providerName, err);
+      setProviderModels((s) => ({ ...s, [providerName]: [] }));
+    } finally {
+      setModelsLoading((s) => ({ ...s, [providerName]: false }));
+    }
+  };
+
   useEffect(() => {
     loadSettings();
   }, [selectedAgentId]);
+
+  // track previous provider so we only clear the model when the provider
+  // actually changes; the previous implementation wiped the saved model on
+  // *every* render, including the initial load.
+  const prevGlobalProvider = React.useRef<string | null>(null);
+  useEffect(() => {
+    if (!globalConfig) return;
+    const prov = globalConfig.defaultProvider;
+    if (!prov) return;
+
+    // fetch models for the (new) provider if we haven't already
+    if (!providerModels[prov] && !modelsLoading[prov]) {
+      loadModelsForProvider(prov);
+    }
+
+    // only clear the model field if the provider has changed since last time
+    if (prevGlobalProvider.current && prevGlobalProvider.current !== prov) {
+      if (globalConfig.defaultModel) {
+        setGlobalConfig((cfg: any) => ({ ...cfg, defaultModel: '' }));
+      }
+    }
+    prevGlobalProvider.current = prov;
+  }, [globalConfig?.defaultProvider]);
+
+  // agent-level override provider watcher with previous-value check
+  const prevAgentProvider = React.useRef<string | null>(null);
+  useEffect(() => {
+    if (!agentConfig) return;
+    const prov = agentConfig.llm?.provider;
+    if (!prov) return;
+
+    // fetch list if necessary
+    if (!providerModels[prov] && !modelsLoading[prov]) {
+      loadModelsForProvider(prov);
+    }
+
+    if (prevAgentProvider.current && prevAgentProvider.current !== prov) {
+      if (agentConfig.llm?.model) {
+        setAgentConfig((cfg: any) => ({
+          ...cfg,
+          llm: { ...cfg.llm, model: '' },
+        }));
+      }
+    }
+    prevAgentProvider.current = prov;
+  }, [agentConfig?.llm?.provider]);
 
   const loadSettings = async () => {
     try {
@@ -182,6 +244,8 @@ export function SettingsPanel({ selectedAgentId }: Props): React.JSX.Element {
 
   const saveGlobal = async () => {
     try {
+      // log to console so users can check DevTools for confirmation
+      console.log('[UI] saving global config', globalConfig);
       await window.pinsrAI.config.save(globalConfig);
       setSaveStatus('Saved!');
       setTimeout(() => setSaveStatus(''), 2000);
@@ -216,7 +280,19 @@ export function SettingsPanel({ selectedAgentId }: Props): React.JSX.Element {
           <select
             style={styles.select}
             value={globalConfig.defaultProvider}
-            onChange={(e) => setGlobalConfig({ ...globalConfig, defaultProvider: e.target.value })}
+            onChange={(e) => {
+              const newProv = e.target.value;
+              // reset the default model when switching providers to avoid
+              // accidentally keeping a model that belongs to the old provider.
+              setGlobalConfig({
+                ...globalConfig,
+                defaultProvider: newProv,
+                defaultModel: '',
+              });
+              // prefetch models for the new provider so the dropdown is
+              // populated if the user immediately focuses it.
+              loadModelsForProvider(newProv);
+            }}
           >
             {providers.map((p) => (
               <option key={p} value={p}>{p}</option>
@@ -235,16 +311,7 @@ export function SettingsPanel({ selectedAgentId }: Props): React.JSX.Element {
               if (!providerName) return;
               if (modelsLoading[providerName]) return;
               if (!providerModels[providerName] || providerModels[providerName].length === 0) {
-                try {
-                  setModelsLoading((s) => ({ ...s, [providerName]: true }));
-                  const models = await (window as any).pinsrAI.providers.getModelsForProvider(providerName);
-                  setProviderModels((s) => ({ ...s, [providerName]: models || [] }));
-                } catch (err) {
-                  console.error('Failed to load models for provider', providerName, err);
-                  setProviderModels((s) => ({ ...s, [providerName]: [] }));
-                } finally {
-                  setModelsLoading((s) => ({ ...s, [providerName]: false }));
-                }
+                await loadModelsForProvider(providerName);
               }
             }}
           >
@@ -350,6 +417,8 @@ export function SettingsPanel({ selectedAgentId }: Props): React.JSX.Element {
           </div>
         </div>
 
+        {/* Tool-call limits are configured per-agent in the Agent Settings screen. */}
+
         <div style={styles.fieldGroup}>
           <div style={styles.sectionTitle}>Secrets</div>
 
@@ -420,6 +489,28 @@ export function SettingsPanel({ selectedAgentId }: Props): React.JSX.Element {
         <div style={styles.section}>
           <div style={styles.sectionTitle}>Agent Settings: {agentConfig.name}</div>
 
+          {onOpenAgentSettings && (
+            <div style={{ marginBottom: '16px' }}>
+              <button
+                style={{
+                  ...styles.saveBtn,
+                  background: '#2a2a4a',
+                  border: '1px solid #7c5cff',
+                  color: '#c0a0ff',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                }}
+                onClick={onOpenAgentSettings}
+              >
+                ⚙️ Open Agent Settings Screen
+              </button>
+              <div style={{ marginTop: '6px', fontSize: '12px', color: '#666' }}>
+                Configure Soul, LLM override, Discord, and Reasoning in the dedicated agent settings screen.
+              </div>
+            </div>
+          )}
+
           <div style={styles.fieldGroup}>
             <label style={styles.label}>Agent Name</label>
             <input
@@ -428,6 +519,8 @@ export function SettingsPanel({ selectedAgentId }: Props): React.JSX.Element {
               onChange={(e) => setAgentConfig({ ...agentConfig, name: e.target.value })}
             />
           </div>
+
+          {/* Per-agent tool-call override moved to the dedicated Agent Settings screen. */}
 
           <div style={styles.fieldGroup}>
             <label style={styles.label}>Description</label>
@@ -443,9 +536,14 @@ export function SettingsPanel({ selectedAgentId }: Props): React.JSX.Element {
             <select
               style={styles.select}
               value={agentConfig.llm?.provider || ''}
-              onChange={(e) =>
-                setAgentConfig({ ...agentConfig, llm: { ...agentConfig.llm, provider: e.target.value } })
-              }
+              onChange={(e) => {
+                const newProv = e.target.value;
+                setAgentConfig({
+                  ...agentConfig,
+                  llm: { ...agentConfig.llm, provider: newProv, model: '' },
+                });
+                if (newProv) loadModelsForProvider(newProv);
+              }}
             >
               <option value="">Use global default</option>
               {providers.map((p) => (

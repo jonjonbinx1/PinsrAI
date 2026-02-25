@@ -71,14 +71,66 @@ export class MemoryStore {
       this.audit(req.agentId, 'redaction', undefined, redactionLog.join('; '));
     }
 
-    // 2. Compute embedding
+    // 2. Compute embedding with contextual prefix (Gap 3 — Contextual Chunk Enrichment)
+    // The prefix is NOT stored in `content`; it only influences the embedding vector,
+    // improving retrieval precision for chunks that lack self-sufficient context.
     let embedding: number[] | null = null;
     if (this.embeddingClient) {
       try {
-        embedding = await this.embeddingClient.embed(sanitizedContent);
+        let textForEmbedding = sanitizedContent;
+        if (this.config.contextualEmbedding) {
+          const tagStr = (req.tags ?? []).slice(0, 5).join(', ') || 'general';
+          const importanceStr = (req.importance ?? this.config.defaultImportance).toFixed(2);
+          textForEmbedding =
+            `[Agent: ${req.agentId} | Tags: ${tagStr} | Importance: ${importanceStr}] ` +
+            sanitizedContent;
+        }
+        embedding = await this.embeddingClient.embed(textForEmbedding);
       } catch {
         // Embedding failed — save without it
         embedding = null;
+      }
+    }
+
+    // 2b. Deduplication check (Gap 9 — Memory Deduplication)
+    // When a near-identical record already exists (cosine similarity ≥ threshold),
+    // merge into the existing record instead of inserting a duplicate.
+    // A text Jaccard guard is applied first to prevent false positives caused by
+    // low-dimensional or prefix-dominated embeddings (e.g. in tests).
+    if (embedding && this.config.deduplicationThreshold > 0) {
+      const neighbors = this.vectorIndex.query(embedding, 1);
+      if (neighbors.length > 0 && neighbors[0].score >= this.config.deduplicationThreshold) {
+        const existing = this.persistence.get(req.agentId, neighbors[0].id);
+        if (existing) {
+          // Text Jaccard guard: require ≥ 70% word overlap before merging.
+          // This prevents deduplication of short strings that happen to share a
+          // contextual embedding prefix but have clearly different content.
+          const existingWords = new Set(existing.content.toLowerCase().split(/\s+/));
+          const newWords = new Set(sanitizedContent.toLowerCase().split(/\s+/));
+          const intersectionSize = [...newWords].filter((w) => existingWords.has(w)).length;
+          const unionSize = new Set([...existingWords, ...newWords]).size;
+          const textJaccard = unionSize > 0 ? intersectionSize / unionSize : 0;
+
+          if (textJaccard >= 0.7) {
+            existing.importance = Math.min(
+              1,
+              existing.importance + this.config.reinforcementIncrement * 2,
+            );
+            existing.metadata = {
+              ...existing.metadata,
+              lastAccessedAt: now,
+              deduplicatedCount: ((existing.metadata?.deduplicatedCount as number) ?? 0) + 1,
+            };
+            this.persistence.upsert(existing);
+            this.audit(
+              req.agentId,
+              'save',
+              existing.id,
+              `Deduplicated: merged with existing record (similarity ≥ ${this.config.deduplicationThreshold.toFixed(2)}, text jaccard ${textJaccard.toFixed(2)})`,
+            );
+            return existing;
+          }
+        }
       }
     }
 
@@ -219,6 +271,29 @@ export class MemoryStore {
     // If no query and no tags were given but we need results, fall back to all active sorted by importance
     if (scores.size === 0 && !req.query && (!req.tags || req.tags.length === 0)) {
       return candidates.slice(0, topK);
+    }
+
+    // ── BM25 Reranking (Gap 4) ────────────────────────────────────────────
+    // After initial hybrid scoring, run a BM25 re-score over the top candidates
+    // and blend it with the existing hybrid score (60 % hybrid + 40 % BM25).
+    if (this.config.rerankingEnabled && req.query && scores.size > 0) {
+      const preCutCandidateIds = Array.from(scores.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, topK * 3)
+        .map(([id]) => id);
+
+      const bm25Results = this.invertedIndex.rerankBM25(req.query, preCutCandidateIds);
+      const maxBm25 = bm25Results[0]?.score ?? 0;
+      if (maxBm25 > 0) {
+        const bm25Weight = 0.4;
+        for (const { id, score } of bm25Results) {
+          if (scores.has(id)) {
+            const hybrid = scores.get(id)!;
+            const normalizedBm25 = score / maxBm25;
+            scores.set(id, hybrid * (1 - bm25Weight) + normalizedBm25 * bm25Weight);
+          }
+        }
+      }
     }
 
     // Sort by score, take topK

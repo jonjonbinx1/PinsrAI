@@ -58,4 +58,29 @@ export class AgentStateStore {
       return state;
     });
   }
+
+  /** Tool-call helpers */
+  getToolCallCount(): number {
+    const state = this.store.readOrDefault({ ...DEFAULT_STATE });
+    return (state.customData && state.customData.toolCalls) ? state.customData.toolCalls : 0;
+  }
+
+  incrementToolCall(): void {
+    this.store.update((current) => {
+      const state = current ?? { ...DEFAULT_STATE };
+      if (!state.customData) state.customData = {};
+      state.customData.toolCalls = (state.customData.toolCalls ?? 0) + 1;
+      state.lastActive = new Date().toISOString();
+      return state;
+    });
+  }
+
+  resetToolCalls(): void {
+    this.store.update((current) => {
+      const state = current ?? { ...DEFAULT_STATE };
+      if (!state.customData) state.customData = {};
+      state.customData.toolCalls = 0;
+      return state;
+    });
+  }
 }

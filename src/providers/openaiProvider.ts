@@ -46,14 +46,18 @@ export class OpenAIProvider implements LLMProvider {
     return OPENAI_PREFIXES.some((prefix) => lower.startsWith(prefix));
   }
 
-  async call(params: LLMCallParams): Promise<LLMCallResult> {
+  async call(params: LLMCallParams, opts?: { signal?: AbortSignal }): Promise<LLMCallResult> {
     const client = this.getClient();
-    const response = await client.chat.completions.create({
+    // Pass through the AbortSignal when supported by underlying SDK
+    const requestOpts: any = {
       model: params.model,
       messages: params.messages,
       temperature: params.temperature ?? 0.7,
       max_tokens: params.maxTokens,
-    });
+    };
+    if (opts?.signal) requestOpts.signal = opts.signal;
+
+    const response = await client.chat.completions.create(requestOpts);
 
     const choice = response.choices?.[0];
     return {

@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as yaml from 'js-yaml';
 import { globalConfigPath, agentConfigPath, ensureDir } from './pinsrPaths';
 import * as path from 'path';
+import { getSystemLogger } from './logging';
 
 // ─── Global Config ───────────────────────────────────────────────────────────
 
@@ -31,6 +32,11 @@ export interface GlobalConfig {
     fileEnabled: boolean;
   };
   apiKeys: Record<string, string>;
+  /** Tool call configuration: per-agent default and optional overrides */
+  maxToolCalls?: {
+    perAgentDefault: number;
+    overrides?: Record<string, number>;
+  };
 }
 
 const DEFAULT_GLOBAL_CONFIG: GlobalConfig = {
@@ -52,10 +58,16 @@ const DEFAULT_GLOBAL_CONFIG: GlobalConfig = {
     fileEnabled: true,
   },
   apiKeys: {},
+  maxToolCalls: {
+    perAgentDefault: 50,
+    overrides: {},
+  },
 };
 
 export function loadGlobalConfig(): GlobalConfig {
   const configPath = globalConfigPath();
+  // log for troubleshooting
+  getSystemLogger().debug(`Loading global config from ${configPath}`);
   if (!fs.existsSync(configPath)) {
     saveGlobalConfig(DEFAULT_GLOBAL_CONFIG);
     return { ...DEFAULT_GLOBAL_CONFIG };
@@ -71,9 +83,11 @@ export function loadGlobalConfig(): GlobalConfig {
 
 export function saveGlobalConfig(config: GlobalConfig): void {
   const configPath = globalConfigPath();
+  getSystemLogger().debug(`Saving global config to ${configPath}`);
   ensureDir(path.dirname(configPath));
   fs.writeFileSync(configPath, yaml.dump(config, { lineWidth: 120 }), 'utf-8');
 }
+
 
 // ─── Agent Config ────────────────────────────────────────────────────────────
 
@@ -93,6 +107,55 @@ export interface DiscordConfig {
  *   'unbounded'  → loop until success or hard failure
  */
 export type ReasoningLimit = number | 'unbounded';
+
+/**
+ * Context management policy for the agent's reasoning loop.
+ *
+ * Controls:
+ *  - How many recent non-system turns are passed to the executor.
+ *  - How long tool outputs are before truncation.
+ *  - Whether tool outputs are automatically persisted to memory.
+ *  - How many memories are recalled for planner calls.
+ *  - How many recent step outputs are injected into planner context
+ *    for long-running multi-step plans.
+ */
+export interface ContextConfig {
+  /** Max non-system messages passed to each executor step call. Default: 6 */
+  executorWindowSize: number;
+  /** Max characters for a single normalised tool output. Default: 800 */
+  maxToolOutputChars: number;
+  /** Auto-save normalised tool outputs to memory for long-plan recall. Default: true */
+  autoPersistToolOutputs: boolean;
+  /** Number of memories to recall per planner call. Default: 5 */
+  memoryRecallTopK: number;
+  /** Max recent step outputs injected into planner as memories. Default: 3 */
+  plannerRecentStepOutputs: number;
+  /**
+   * Estimated token budget for the executor context window.
+   * When the windowed message array exceeds this limit the window is further
+   * trimmed oldest-first until it fits.  Default: 16000.
+   */
+  contextTokenBudget: number;
+  /**
+   * Estimated token count of non-system conversationHistory entries that
+   * triggers automatic LLM-based summarization of the oldest turns.
+   * Set to 0 to disable summarization.  Default: 3000.
+   */
+  conversationSummarizationThreshold: number;
+  /**
+   * After summarization, the rolling summary message is targeted at this
+   * many estimated tokens so the compressed summary doesn't itself grow
+   * unbounded.  Default: 600.
+   */
+  summarizationTargetTokens: number;
+  /**
+   * Perform a fresh memory search keyed on each individual plan step
+   * description before executing that step.  Default: true.
+   */
+  perStepMemoryRecall: boolean;
+  /** Number of memories recalled per plan step (perStepMemoryRecall). Default: 3 */
+  perStepMemoryTopK: number;
+}
 
 export interface ReasoningConfig {
   /** Master switch – when false no reflection or verification loops run. */
@@ -115,6 +178,10 @@ export interface AgentConfig {
   };
   discord: DiscordConfig;
   reasoning: ReasoningConfig;
+  /** Context management policy for the reasoning loop. */
+  context: ContextConfig;
+  /** Optional per-agent maximum tool-calls for this agent. When omitted the global per-agent default is used. */
+  maxToolCalls?: number;
 }
 
 const DEFAULT_AGENT_CONFIG: AgentConfig = {
@@ -136,6 +203,18 @@ const DEFAULT_AGENT_CONFIG: AgentConfig = {
     enabled: true,
     maxReflectionPasses: 1,
     maxVerificationRetries: 1,
+  },
+  context: {
+    executorWindowSize: 6,
+    maxToolOutputChars: 800,
+    autoPersistToolOutputs: true,
+    memoryRecallTopK: 5,
+    plannerRecentStepOutputs: 3,
+    contextTokenBudget: 16_000,
+    conversationSummarizationThreshold: 3_000,
+    summarizationTargetTokens: 600,
+    perStepMemoryRecall: true,
+    perStepMemoryTopK: 3,
   },
 };
 

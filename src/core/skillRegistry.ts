@@ -7,7 +7,8 @@ import { SkillDefinition, VerificationRecord, VerificationStatus, SkillInvokeInp
 import * as os from 'os';
 import { discoverSkills } from '../skills/skillLoader';
 import { pullSkillUpdates, syncRemoteSkillsRepo } from '../skills/skillVerifier';
-import { loadGlobalConfig } from './config';
+import { loadGlobalConfig, loadAgentConfig } from './config';
+import { getToolCallTracker } from './toolCallTracker';
 import { localSkillsDir, userSkillsDir } from './pinsrPaths';
 import { invokeSkillSubprocess } from '../skills/skillExecutor';
 import { AgentConfig } from './config';
@@ -168,7 +169,7 @@ export class SkillRegistry {
     skillName: string,
     action: string,
     params: Record<string, any>,
-    options?: { cwd?: string; timeoutMs?: number },
+    options?: { cwd?: string; timeoutMs?: number; force?: boolean },
   ): Promise<SkillInvokeResult> {
     const logger = getSystemLogger();
     const skill = this.get(skillName);
@@ -230,8 +231,26 @@ export class SkillRegistry {
 
     logger.info(`Invoking skill: ${canonicalSkillKey} (requested as ${skillName}) action=${action} agent=${agentId}`);
     const startTime = Date.now();
+    const tracker = getToolCallTracker();
+    // Enforce tool-call budgets (per-agent) unless caller forces the invocation.
+    if (!options?.force) {
+      const can = tracker.canInvoke(agentId);
+      if (!can.allowed) {
+        logger.warn(`Tool call denied for agent ${agentId}: ${can.reason}`);
+        return {
+          success: false,
+          output: null,
+          error: `Tool call denied: ${can.reason}`,
+          metadata: { durationMs: Date.now() - startTime, toolLimitReached: true, reason: can.reason },
+        };
+      }
+    }
 
+    // Perform the invocation and count it. If forced, still increment the counter.
     try {
+      try {
+        tracker.increment(agentId);
+      } catch {}
       const result = await invokeSkillSubprocess(skill, input, options?.timeoutMs || 30000);
       logger.info(
         `Skill ${canonicalSkillKey} completed: success=${result.success} duration=${Date.now() - startTime}ms`,

@@ -30,7 +30,7 @@ export interface LLMCallResult {
 export interface LLMProvider {
   name: string;
   supportsModel(model: string): boolean;
-  call(params: LLMCallParams): Promise<LLMCallResult>;
+  call(params: LLMCallParams, opts?: { signal?: AbortSignal }): Promise<LLMCallResult>;
   /** Optional: query provider for available models (for UX) */
   getModels?(): Promise<
     Array<{

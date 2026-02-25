@@ -113,9 +113,36 @@ function registerIpcHandlers(): void {
       discordBindings.set(agentId, binding);
     }
 
-    // Forward agent events to renderer
+    // Forward agent events to renderer. Send both a generic channel and a
+    // per-agent channel to allow renderer windows to subscribe to only the
+    // agent they care about.
     instance.on('message', (msg: any) => {
-      mainWindow?.webContents.send('agent:message', { agentId, message: msg });
+      try {
+        mainWindow?.webContents.send('agent:message', { agentId, message: msg });
+        // Per-agent channel (safe, deterministic delivery for a single-agent view)
+        mainWindow?.webContents.send(`agent:message:${agentId}`, msg);
+      } catch (e) {
+        // Best-effort — don't let UI notification failures crash the agent
+        logger.warn(`Failed to forward agent message for ${agentId}: ${e}`);
+      }
+    });
+    instance.on('tool-limit', (data: any) => {
+      try {
+        mainWindow?.webContents.send('agent:tool-limit', { agentId, ...data });
+        mainWindow?.webContents.send(`agent:tool-limit:${agentId}`, data);
+      } catch (e) {
+        logger.warn(`Failed to forward agent tool-limit for ${agentId}: ${e}`);
+      }
+    });
+
+    // forward plan updates likewise
+    instance.on('plan', (plan: any) => {
+      try {
+        mainWindow?.webContents.send('agent:plan', { agentId, plan });
+        mainWindow?.webContents.send(`agent:plan:${agentId}`, plan);
+      } catch (e) {
+        logger.warn(`Failed to forward agent plan for ${agentId}: ${e}`);
+      }
     });
 
     return { success: true, name: config.name };
@@ -127,6 +154,18 @@ function registerIpcHandlers(): void {
       await binding.stop();
       discordBindings.delete(agentId);
     }
+    // If there's an in-flight message for this agent, abort it so the
+    // agent's processing halts promptly before stopping the instance.
+    const controller = activeMessageControllers.get(agentId);
+    if (controller) {
+      try {
+        controller.abort();
+      } catch (e) {
+        logger.warn(`Failed to abort active message controller for ${agentId}: ${e}`);
+      }
+      activeMessageControllers.delete(agentId);
+    }
+
     await agentManager.stopAgent(agentId);
     return { success: true };
   });
@@ -147,6 +186,21 @@ function registerIpcHandlers(): void {
     } finally {
       activeMessageControllers.delete(agentId);
     }
+  });
+
+  // Agent tool-call decision (approve/decline) from UI
+  ipcMain.handle('agents:respond-toolcall', async (_, agentId: string, decision: boolean) => {
+    const inst = agentManager.getAgent(agentId);
+    if (!inst) return { success: false, error: 'Agent not running' };
+    try {
+      if (typeof (inst as any).respondToToolCall === 'function') {
+        (inst as any).respondToToolCall(decision);
+        return { success: true };
+      }
+    } catch (err) {
+      return { success: false, error: String(err) };
+    }
+    return { success: false, error: 'Respond handler not available' };
   });
 
   ipcMain.handle('agents:cancel-message', async (_, agentId: string) => {
@@ -172,6 +226,24 @@ function registerIpcHandlers(): void {
     saveAgentConfig(agentId, config);
     const agent = agentManager.getAgent(agentId);
     if (agent) agent.reloadConfig();
+    return { success: true };
+  });
+
+  ipcMain.handle('agents:get-soul', (_, agentId: string) => {
+    const { agentSoulPath } = require('../core/pinsrPaths');
+    const soulPath = agentSoulPath(agentId);
+    if (!fs.existsSync(soulPath)) return '';
+    return fs.readFileSync(soulPath, 'utf-8');
+  });
+
+  ipcMain.handle('agents:save-soul', (_, agentId: string, content: string) => {
+    const { agentSoulPath, agentDir: getAgentDir } = require('../core/pinsrPaths');
+    const soulPath = agentSoulPath(agentId);
+    const dir = path.dirname(soulPath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(soulPath, content, 'utf-8');
+    // The SoulLoader's file-watcher will automatically pick up the change
+    // if the agent is running. No explicit reload call needed.
     return { success: true };
   });
 
@@ -278,7 +350,29 @@ function registerIpcHandlers(): void {
   ipcMain.handle('config:get', () => loadGlobalConfig());
 
   ipcMain.handle('config:save', (_, config: GlobalConfig) => {
+    logger.info(`Global config save requested: provider=${config.defaultProvider} model=${config.defaultModel}`);
     saveGlobalConfig(config);
+    return { success: true };
+  });
+
+  // Tool-call counters API (per-agent only)
+  ipcMain.handle('toolcalls:get', (_, agentId: string) => {
+    const { getToolCallTracker } = require('../core/toolCallTracker');
+    const tracker = getToolCallTracker();
+    return tracker.getCounts(agentId);
+  });
+
+  ipcMain.handle('toolcalls:reset-agent', async (_, agentId: string) => {
+    const { getToolCallTracker } = require('../core/toolCallTracker');
+    const tracker = getToolCallTracker();
+    tracker.resetAgent(agentId);
+    // Also attempt to notify running agent instance
+    try {
+      const instance = agentManager.getAgent(agentId);
+      if (instance && typeof instance.resetToolCalls === 'function') {
+        instance.resetToolCalls();
+      }
+    } catch {}
     return { success: true };
   });
 

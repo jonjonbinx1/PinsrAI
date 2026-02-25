@@ -21,6 +21,10 @@ contextBridge.exposeInMainWorld('pinsrAI', {
     getConfig: (agentId: string) => ipcRenderer.invoke('agents:get-config', agentId),
     saveConfig: (agentId: string, config: any) =>
       ipcRenderer.invoke('agents:save-config', agentId, config),
+    getSoul: (agentId: string) => ipcRenderer.invoke('agents:get-soul', agentId),
+    saveSoul: (agentId: string, content: string) =>
+      ipcRenderer.invoke('agents:save-soul', agentId, content),
+    respondToolcall: (agentId: string, decision: boolean) => ipcRenderer.invoke('agents:respond-toolcall', agentId, decision),
   },
 
   // ─── Skill Operations ───────────────────────────────────────────────────
@@ -50,6 +54,10 @@ contextBridge.exposeInMainWorld('pinsrAI', {
     get: () => ipcRenderer.invoke('config:get'),
     save: (config: any) => ipcRenderer.invoke('config:save', config),
   },
+  toolcalls: {
+    get: (agentId: string) => ipcRenderer.invoke('toolcalls:get', agentId),
+    resetAgent: (agentId: string) => ipcRenderer.invoke('toolcalls:reset-agent', agentId),
+  },
 
   // ─── Provider Operations ────────────────────────────────────────────────
   providers: {
@@ -63,6 +71,32 @@ contextBridge.exposeInMainWorld('pinsrAI', {
     const handler = (_event: any, data: any) => callback(data);
     ipcRenderer.on('agent:message', handler);
     return () => ipcRenderer.removeListener('agent:message', handler);
+  },
+  // Subscribe to messages for a specific agent only. Returns an unsubscribe function.
+  onAgentMessageForAgent: (agentId: string, callback: (message: any) => void) => {
+    const channel = `agent:message:${agentId}`;
+    const handler = (_event: any, data: any) => callback(data);
+    ipcRenderer.on(channel, handler);
+    return () => ipcRenderer.removeListener(channel, handler);
+  },
+  onAgentToolLimit: (callback: (data: { agentId: string; skillName?: string; reason?: string }) => void) => {
+    const handler = (_event: any, data: any) => callback(data);
+    ipcRenderer.on('agent:tool-limit', handler);
+    return () => ipcRenderer.removeListener('agent:tool-limit', handler);
+  },
+  onAgentToolLimitForAgent: (agentId: string, callback: (data: any) => void) => {
+    const channel = `agent:tool-limit:${agentId}`;
+    const handler = (_event: any, data: any) => callback(data);
+    ipcRenderer.on(channel, handler);
+    return () => ipcRenderer.removeListener(channel, handler);
+  },
+  // Subscribe to plan updates for a specific agent. The callback receives the
+  // full Plan object each time it changes. Returns cleanup function.
+  onAgentPlanForAgent: (agentId: string, callback: (plan: any) => void) => {
+    const channel = `agent:plan:${agentId}`;
+    const handler = (_event: any, data: any) => callback(data);
+    ipcRenderer.on(channel, handler);
+    return () => ipcRenderer.removeListener(channel, handler);
   },
 
   // ─── Marketplace ─────────────────────────────────────────────────────────

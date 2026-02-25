@@ -32,9 +32,9 @@ export class CustomScriptProvider implements LLMProvider {
     }
   }
 
-  async call(params: LLMCallParams): Promise<LLMCallResult> {
+  async call(params: LLMCallParams, opts?: { signal?: AbortSignal }): Promise<LLMCallResult> {
     try {
-      const result = await this.mod.call(params);
+      const result = await this.mod.call(params, opts);
       return {
         content: typeof result.content === 'string' ? result.content : String(result.content ?? ''),
         usage: result.usage,

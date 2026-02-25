@@ -4,6 +4,45 @@
 
 import type { SkillUiSchema } from './skillUiSchema';
 
+// ─── Skill Action Schema ───────────────────────────────────────────────────────
+
+/**
+ * A single key/value constraint enforced by the executor before a skill is
+ * invoked (e.g. maxBytes, requireConfirm, sandboxedTo).
+ */
+export type SkillActionConstraints = Record<string, unknown>;
+
+/**
+ * Machine-readable definition of one action exposed by an executable skill.
+ * Parsed from the `actions` array in skill.md frontmatter.
+ */
+export interface SkillActionDef {
+  /** Action name (must match the `action` field the LLM will emit). */
+  name: string;
+  /** Short human-readable purpose for planner context. */
+  purpose: string;
+  /**
+   * JSON Schema (draft-07) describing the params object.
+   * Used by the pre-execution validator (AJV-compatible).
+   */
+  paramsSchema?: Record<string, unknown>;
+  /**
+   * JSON Schema describing the expected result shape (optional / informational).
+   */
+  resultSchema?: Record<string, unknown>;
+  /**
+   * One or two canonical JSON invocation example strings (no markdown fences).
+   * Injected verbatim into the planner context so the model knows the format.
+   */
+  examples?: string;
+  /**
+   * Executor-enforced constraints (e.g. maxBytes, requireConfirm, sandboxedTo).
+   */
+  constraints?: SkillActionConstraints;
+}
+
+// ─── Skill Metadata ───────────────────────────────────────────────────────────
+
 export interface SkillMetadata {
   /** Unique skill name (derived from frontmatter or folder name) */
   name: string;
@@ -25,6 +64,16 @@ export interface SkillMetadata {
   llmModel?: string;
   /** Searchable tags */
   tags: string[];
+  /**
+   * One-line human + machine purpose for retrieval and planner context.
+   * Parsed from the `usage` frontmatter field.
+   */
+  usage?: string;
+  /**
+   * Machine-readable action definitions for executable skills.
+   * Parsed from the `actions` frontmatter array.
+   */
+  actions?: SkillActionDef[];
 }
 
 export interface SkillDefinition {

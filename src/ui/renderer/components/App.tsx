@@ -5,12 +5,13 @@
 import React, { useState, useEffect } from 'react';
 import { AgentList } from './AgentList';
 import { AgentChatView } from './AgentChatView';
+import { AgentSettingsView } from './AgentSettingsView';
 import { SettingsPanel } from './SettingsPanel';
 import { SkillManagementView } from './SkillManagementView';
 import { MarketplaceView } from './MarketplaceView';
 import type { AgentInfo } from '../types';
 
-type View = 'chat' | 'settings' | 'skills' | 'marketplace';
+type View = 'chat' | 'settings' | 'skills' | 'marketplace' | 'agent-settings';
 
 const styles = {
   container: {
@@ -108,18 +109,45 @@ export function App(): React.JSX.Element {
     await loadAgents();
   };
 
+  const openAgentSettings = () => {
+    if (selectedAgentId) setView('agent-settings');
+  };
+
   const renderMain = () => {
     switch (view) {
       case 'chat':
         if (!selectedAgentId) {
           return <div style={styles.empty}>Select an agent to start chatting</div>;
         }
-        return <AgentChatView agentId={selectedAgentId} onAgentsChanged={loadAgents} />;
+        return (
+          <AgentChatView
+            agentId={selectedAgentId}
+            onAgentsChanged={loadAgents}
+            onOpenAgentSettings={openAgentSettings}
+          />
+        );
       case 'settings':
-        return <SettingsPanel selectedAgentId={selectedAgentId} />;
+        return (
+          <SettingsPanel
+            selectedAgentId={selectedAgentId}
+            onOpenAgentSettings={selectedAgentId ? openAgentSettings : undefined}
+          />
+        );
       case 'skills':
         return <SkillManagementView selectedAgentId={selectedAgentId} />;      case 'marketplace':
-        return <MarketplaceView />;      default:
+        return <MarketplaceView />;
+      case 'agent-settings':
+        if (!selectedAgentId) {
+          setView('settings');
+          return null;
+        }
+        return (
+          <AgentSettingsView
+            agentId={selectedAgentId}
+            onBack={() => setView('chat')}
+          />
+        );
+      default:
         return null;
     }
   };

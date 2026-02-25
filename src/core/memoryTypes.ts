@@ -77,6 +77,25 @@ export interface MemoryStoreConfig {
     importance: number;
     recency: number;
   };
+  /**
+   * Prepend a short context prefix (agentId + tags) to the text before
+   * computing the embedding — NOT stored in content.  Default: true.
+   * (Gap 3 — Contextual Chunk Enrichment)
+   */
+  contextualEmbedding: boolean;
+  /**
+   * Cosine similarity threshold above which a new memory is treated as a
+   * near-duplicate of an existing record and merged instead of inserted.
+   * Set to 0 to disable deduplication.  Default: 0.92.
+   * (Gap 9 — Memory Deduplication)
+   */
+  deduplicationThreshold: number;
+  /**
+   * After initial hybrid retrieval, re-score candidates with BM25 to
+   * improve final ranking quality.  Default: true.
+   * (Gap 4 — BM25 Reranking)
+   */
+  rerankingEnabled: boolean;
 }
 
 export const DEFAULT_MEMORY_STORE_CONFIG: MemoryStoreConfig = {
@@ -89,6 +108,9 @@ export const DEFAULT_MEMORY_STORE_CONFIG: MemoryStoreConfig = {
     importance: 0.3,
     recency: 0.2,
   },
+  contextualEmbedding: true,
+  deduplicationThreshold: 0.98,
+  rerankingEnabled: true,
 };
 
 // ─── Audit Entry ─────────────────────────────────────────────────────────────
